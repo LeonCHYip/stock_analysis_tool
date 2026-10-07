@@ -109,6 +109,28 @@ def _save_prefs(prefs: dict) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # Daily newsletter control (daily_email/)
 # ─────────────────────────────────────────────────────────────────────────────
+def _export_scan_cache(why: str) -> int:
+    """Write daily_email/reports/scan_cache.json for the Daily Scan email.
+
+    Returns the number of tickers exported (0 on any failure). Never raises --
+    a failed export must not take down a scan or a sidebar click; the email has
+    its own gate and simply refuses to send on stale or thin data.
+    """
+    try:
+        nc = _newsletter_ctl()
+        con = storage._conn()
+        try:
+            meta = nc.refresh_scan_cache(con, n_universe=len(load_ticker_list()))
+        finally:
+            del con                      # release the locked cursor promptly
+        n = int(meta.get("n_scanned_session") or 0)
+        _slog(f"[scan-export] {why}: {n} ticker(s) for session {meta.get('session')}")
+        return n
+    except Exception as e:
+        _slog(f"[scan-export] {why}: failed: {e}")
+        return 0
+
+
 def _newsletter_ctl():
     """Import daily_email/newsletter_control.py lazily.
 
@@ -138,7 +160,8 @@ from fundamental_fetcher import fetch_fundamental
 from peers_fetcher import get_peer_valuations, clear_peer_cache
 import vpn_switcher
 from yf_session import get_fund_pool, close_thread_curl
-from indicators    import evaluate_all, score_indicators
+from indicators    import evaluate_all
+from scoring       import compute_score, compute_tech_score, compute_fund_score
 import storage
 import fx_rates
 import fx_display
@@ -1016,69 +1039,6 @@ def _f(v) -> float | None:
         return float(v) if v is not None else None
     except Exception:
         return None
-
-
-def compute_score(row: dict) -> float:
-    """Compute 0–100 composite score from analysis_runs sub-indicator columns.
-
-    Scoring rules (max 100):
-      T1/T2 pairs — price PASS → 2.5; price+vol both PASS → 5  (4 pairs × 5 = 20)
-      T3.1–T3.4   — each 5 pts                                  (4 × 5 = 20)
-      T4.1–T4.2   — each 5 pts                                  (2 × 5 = 10)
-      F1.1–F4.2   — each 5 pts                                  (8 × 5 = 40)
-      F5, F6      — each 5 pts                                  (2 × 5 = 10)
-    """
-    def p(col: str) -> bool:
-        return str(row.get(col, "NA")).upper() == "PASS"
-
-    s = 0.0
-    # T1 pairs: price only → 2.5; price + vol → 5
-    if p("T1_sub_3m_price"):  s += 2.5 + (2.5 if p("T1_sub_3m_vol") else 0)
-    if p("T1_sub_12m_price"): s += 2.5 + (2.5 if p("T1_sub_12m_vol") else 0)
-    # T2 pairs
-    if p("T2_sub_3m_price"):  s += 2.5 + (2.5 if p("T2_sub_3m_vol") else 0)
-    if p("T2_sub_12m_price"): s += 2.5 + (2.5 if p("T2_sub_12m_vol") else 0)
-    # T3 (each 5)
-    for c in ("T3_sub_ma10_20", "T3_sub_ma20_50", "T3_sub_ma50_150", "T3_sub_ma150_200"):
-        if p(c): s += 5
-    # T4 (each 5)
-    for c in ("T4_sub_has_big_up", "T4_sub_no_big_down"):
-        if p(c): s += 5
-    # F1–F4 sub-indicators (each 5)
-    for c in ("F1_sub_q_rev", "F1_sub_q_eps", "F2_sub_a_rev", "F2_sub_a_eps",
-              "F3_sub_q_rev_yoy", "F3_sub_q_eps_yoy", "F4_sub_a_rev_yoy", "F4_sub_a_eps_yoy"):
-        if p(c): s += 5
-    # F5, F6 main indicators (each 5)
-    for c in ("F5", "F6"):
-        if p(c): s += 5
-    return s
-
-
-def compute_tech_score(row: dict) -> float:
-    """Compute 0–50 technical score (T1–T4 only)."""
-    def p(col): return str(row.get(col, "NA")).upper() == "PASS"
-    s = 0.0
-    if p("T1_sub_3m_price"):  s += 2.5 + (2.5 if p("T1_sub_3m_vol") else 0)
-    if p("T1_sub_12m_price"): s += 2.5 + (2.5 if p("T1_sub_12m_vol") else 0)
-    if p("T2_sub_3m_price"):  s += 2.5 + (2.5 if p("T2_sub_3m_vol") else 0)
-    if p("T2_sub_12m_price"): s += 2.5 + (2.5 if p("T2_sub_12m_vol") else 0)
-    for c in ("T3_sub_ma10_20", "T3_sub_ma20_50", "T3_sub_ma50_150", "T3_sub_ma150_200"):
-        if p(c): s += 5
-    for c in ("T4_sub_has_big_up", "T4_sub_no_big_down"):
-        if p(c): s += 5
-    return s
-
-
-def compute_fund_score(row: dict) -> float:
-    """Compute 0–50 fundamental score (F1–F6 only)."""
-    def p(col): return str(row.get(col, "NA")).upper() == "PASS"
-    s = 0.0
-    for c in ("F1_sub_q_rev", "F1_sub_q_eps", "F2_sub_a_rev", "F2_sub_a_eps",
-              "F3_sub_q_rev_yoy", "F3_sub_q_eps_yoy", "F4_sub_a_rev_yoy", "F4_sub_a_eps_yoy"):
-        if p(c): s += 5
-    for c in ("F5", "F6"):
-        if p(c): s += 5
-    return s
 
 
 def _mkt_cap_b(v) -> float | None:
@@ -2078,6 +2038,13 @@ def scan_thread_func(tickers, analysis_dt, daily_date, weekly_date,
     # Invalidate cached loaders so the finished scan's data is picked up
     # (latest_run_dt also advances, but bump explicitly so it's immediate).
     _bump_data_version()
+
+    # Export the scan for the Daily Scan email. It has to happen here: the
+    # newsletter runs as a separate process and DuckDB refuses every other
+    # connection while this app holds its writable one, so the email can only
+    # ever read a snapshot. This is the point where the data it needs has just
+    # been written and the connection is already in hand.
+    _export_scan_cache("after scan")
 
     # Clear the process-level scan record so a reconnecting session doesn't
     # re-adopt a finished scan and block launching a fresh one.
@@ -4240,6 +4207,25 @@ def _render_newsletter_panel() -> None:
         st.caption(f"**Last sent** {last_session} ({_nl_dow(last_session)}){_when}")
     else:
         st.caption("**Last sent** — never")
+
+    # Daily Scan is a second, independent email: it rides the same run but has
+    # its own sent-ledger entry and its own completeness gate, so it can be
+    # pending long after the close report has gone out.
+    try:
+        _sc = nc.scan_state()
+    except Exception:
+        _sc = None
+    if _sc:
+        if _sc["blocked"]:
+            st.caption(f"**Scan email** ⏳ {_sc['blocked']}")
+        elif _sc["sent"]:
+            st.caption(f"**Scan email** sent · {_sc['n_scanned']:,}"
+                       + (f"/{_sc['n_universe']:,}" if _sc["n_universe"] else "")
+                       + " scanned")
+        else:
+            st.caption(f"**Scan email** ready · {_sc['n_scanned']:,}"
+                       + (f"/{_sc['n_universe']:,}" if _sc["n_universe"] else "")
+                       + " scanned")
     st.caption(f"**To** {', '.join(recips)}" if recips
                else "**To** ⚠️ no recipients configured")
 
@@ -4287,9 +4273,12 @@ def _render_newsletter_panel() -> None:
             del _con
         except Exception as _exc:
             _slog(f"[newsletter] universe cache refresh failed: {_exc}")
+        # Same reasoning for the scan snapshot the Daily Scan email reads.
+        _n_scan = _export_scan_cache("send-now")
         ok, msg = nc.start_manual_run(force=_force, email=True)
         if ok and _n_uni:
-            msg = f"{msg} Universe cache refreshed ({_n_uni:,} stocks)."
+            msg = (f"{msg} Caches refreshed ({_n_uni:,} stocks, "
+                   f"{_n_scan:,} scanned).")
         _nl_msg("success" if ok else "error", msg)
         _nl_rerun()
 

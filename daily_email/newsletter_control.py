@@ -179,13 +179,14 @@ def next_fire_dt(now: datetime | None = None) -> datetime | None:
 # ─────────────────────────────────────────────────────────────────────────────
 # Delivery history / health
 # ─────────────────────────────────────────────────────────────────────────────
-def sent_sessions() -> list[str]:
-    """Sessions actually emailed, deduped and sorted. The file is append-only
-    and does contain duplicates (a --force resend adds a second line)."""
-    try:
-        return sorted(set(SENT_LOG.read_text(encoding="utf-8").split()))
-    except Exception:
-        return []
+def sent_sessions(report: str = "close") -> list[str]:
+    """Sessions for which `report` was emailed, deduped and sorted.
+
+    Lines are "<session> <report>" since October 2026; a bare "<session>" is a
+    legacy line and means close. A plain whitespace split would now read the
+    report names themselves as session dates.
+    """
+    return sorted({sess for sess, rep in _sent_pairs() if rep == report})
 
 
 def run_state() -> dict:
@@ -195,21 +196,27 @@ def run_state() -> dict:
         return {}
 
 
-def last_sent() -> tuple[str | None, datetime | None]:
+def last_sent(report: str = "close") -> tuple[str | None, datetime | None]:
     """(session date, when it was sent). The timestamp comes from run_state.json
     when it describes that same session, else the archived report's mtime."""
-    sessions = sent_sessions()
+    sessions = sent_sessions(report)
     if not sessions:
         return None, None
     session = sessions[-1]
 
     st = run_state()
-    if st.get("session") == session and st.get("outcome") == "sent":
+    _rep = (st.get("reports") or {}).get(report, {})
+    if st.get("session") == session and _rep.get("outcome") == "sent":
         try:
             return session, datetime.fromisoformat(st["finished_at"])
         except Exception:
             pass
-    archive = REPORTS_DIR / f"{session}_close.html"
+    if report == "close" and st.get("session") == session and st.get("outcome") == "sent":
+        try:
+            return session, datetime.fromisoformat(st["finished_at"])
+        except Exception:
+            pass
+    archive = REPORTS_DIR / f"{session}_{report}.html"
     try:
         return session, datetime.fromtimestamp(archive.stat().st_mtime, CST)
     except Exception:
@@ -224,7 +231,7 @@ def health() -> dict:
     missing session if the machine was asleep for all five slots.
     """
     target = mc.last_completed_trading_day()
-    sent = sent_sessions()
+    sent = sent_sessions("close")
     st = run_state()
     return {
         "target": target,
@@ -420,6 +427,51 @@ def refresh_universe_cache(con) -> int:
         sys.path.append(str(HERE))
     import daily_close
     return daily_close.refresh_universe_cache(con)
+
+
+def refresh_scan_cache(con, n_universe: int = 0) -> dict:
+    """Export the auto-scan's results for the Daily Scan email.
+
+    Same arrangement as refresh_universe_cache: the app holds the only writable
+    DuckDB connection, so it exports on the newsletter subprocess's behalf.
+    """
+    if str(HERE) not in sys.path:
+        sys.path.append(str(HERE))
+    import daily_close
+    return daily_close.refresh_scan_cache(con, n_universe=n_universe)
+
+
+def scan_state() -> dict:
+    """What the sidebar needs to say about the Daily Scan email."""
+    try:
+        import daily_close
+    except Exception:
+        if str(HERE) not in sys.path:
+            sys.path.append(str(HERE))
+        import daily_close
+    blob = daily_close.read_scan_cache()
+    target = mc.last_completed_trading_day()
+    return {
+        "session": blob.get("session"),
+        "n_scanned": int(blob.get("n_scanned_session") or 0),
+        "n_universe": int(blob.get("n_universe") or 0),
+        "min_required": daily_close.SCAN_MIN_TICKERS,
+        "blocked": daily_close.scan_gate(blob, target) if target else "no session",
+        "sent": (target, "scan") in _sent_pairs() if target else False,
+    }
+
+
+def _sent_pairs() -> set[tuple[str, str]]:
+    """Mirror of daily_close's ledger parser; a bare date means the close report."""
+    out: set[tuple[str, str]] = set()
+    try:
+        for line in SENT_LOG.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if parts:
+                out.add((parts[0], parts[1] if len(parts) > 1 else "close"))
+    except Exception:
+        pass
+    return out
 
 
 def log_tail(path: Path, n: int = 20) -> list[str]:

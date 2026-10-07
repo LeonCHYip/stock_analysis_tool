@@ -74,6 +74,7 @@ config.py       ← Loads .env; exposes FMP_API_KEY (currently unused)
 | `peers_fetcher.py` | Yahoo Finance `recommendationsbysymbol` endpoint → peer forward PE and P/B. In-memory cache per process. |
 | `ai_analyzer.py` | Calls Gemini 2.5 Flash with a structured prompt. Requires `GEMINI_API_KEY` or `GOOGLE_API_KEY` in `.env`. |
 | `column_catalog.py` | Authoritative column reference used to render the "Column Reference" tab in the UI. **Must be kept in sync** whenever columns are added/renamed in `app.py`. |
+| `scoring.py` | The 0–100 composite score over an `analysis_runs` row. Pure functions, no I/O. Shared by `app.py` and the Daily Scan email so the two can never disagree on a number. |
 | `market_calendar.py` | NYSE calendar via `pandas_market_calendars`. `et_today()` always returns Eastern-timezone date regardless of user's local clock. |
 | `vpn_switcher.py` | Mullvad CLI wrapper. Used in bulk scan batches to rotate IP between yfinance request groups to reduce rate-limiting. Optional — gracefully skips if `mullvad` not in PATH. |
 | `daily_email/daily_close.py` | Daily post-close email newsletter: index board (incl. gold/crypto), SOXL RSI + constituent movers, and top-10/bottom-10 $10B+ movers with sector, industry, AI reason and 48h news. Fetches **all prices live from yfinance** and opens DuckDB **read-only** for market cap/sector/industry only. Reads shared `config.py` / `market_calendar.py` from the repo root via a `sys.path` append. Scheduled by `daily_email/com.leon.dailyclose.plist`. |
@@ -123,7 +124,17 @@ All scored as `PASS / PARTIAL / FAIL / NA`. Sub-indicators individually scored a
 | F5 | Forward PE vs Peers | Ticker's forward PE ≤ peer median (binary) |
 | F6 | P/B vs Peers | Ticker's P/B ≤ peer median (binary) |
 
-Scoring: `PASS=1, PARTIAL=0.5, FAIL/NA=0` → total score 0–10 used for scan ranking.
+**Scoring is 0–100, in `scoring.py`** — `compute_score()`, plus `compute_tech_score()` and
+`compute_fund_score()` (0–50 each, summing to the total). It reads **only** the `*_sub_*`
+columns of `analysis_runs` plus the `F5`/`F6` parents; the `T1`–`T4`/`F1`–`F4` parents are
+ignored because they only summarise their sub-checks. A T1/T2 pair scores 2.5 when price passes
+alone and 5 when price *and* volume pass. Anything that is not the literal string `"PASS"`
+scores zero, so a missing column degrades to 0 rather than raising.
+
+The module sits outside `app.py` so the UI and the Daily Scan email score from the same code —
+`app.py` can never be imported (it renders at module scope), and a copy in the newsletter would
+drift. `indicators.score_indicators()` is a **different, dead** 0–10 formula with no callers;
+this file used to document it as the scan score, which was wrong.
 
 ---
 
@@ -370,6 +381,55 @@ compares the window average against the preceding window** (`avg(vol[-63:]) / av
 `period="3y"` not `"2y"`: the 1-year volume comparison needs 504 bars and two calendar years
 returns ~501, which silently nulled every `vol_1y`. `group_by="ticker"` is required — the default
 groups by field, so `df[ticker]` raises and every horizon comes back `None`.
+
+### Daily Scan email (second newsletter)
+
+`daily_close.py` sends **two** emails from **one** run: the market-close report and a "Daily
+Scan" report of the top scorers. One run, not two processes — `news_fetcher.fill_bodies()`
+shares a single body-fetch pool across every ticker under one wall-clock deadline, which is the
+only reason the news phase finishes in time, and a second process would also duplicate the
+`fetch_multi_horizon` download and the Gemini calls. The scan tickers therefore ride the close
+report's news union, horizon download and quote sweep; `build_report(scan_blob=...)` enriches
+them in place and returns them as `ctx["scan_top"]` / `ctx["scan_liquid"]`.
+
+The two lists are top-`SCAN_N` by score, and top-`SCAN_N` by score among names whose
+`dvol_cap_pct` exceeds `SCAN_DVOL_CAP_MIN_PCT` (2% of market cap traded per day — the same
+figure as the UI's `Avg $Vol 20D / Mkt Cap%`, mirrored down to its `round(..., 4)` and its
+falsy guard). Ties break ticker-alphabetically, matching the UI's `rank(method="min")` over
+rows ordered `run_dt DESC, ticker ASC`. Because the score is a coarse lattice over ~2,500
+tickers, a top-10 routinely slices through a tie — `scan_tie_note()` says so in the email
+rather than implying a ranking that does not exist.
+
+**Nothing is re-scanned.** The email reads `analysis_runs`, the table the 16:30 auto-scan
+writes, via a JSON snapshot.
+
+**`reports/scan_cache.json`** is that snapshot, written by `refresh_scan_cache(con)` — called
+from `app.py`, never from the newsletter, because DuckDB refuses every other connection while
+Streamlit holds its writable one, which is exactly when a scan exists. Two call sites:
+immediately after the scan finishes (`_export_scan_cache("after scan")`, the primary path —
+the sidebar hook alone would never fire for the five launchd slots) and in the Send-now handler.
+Rows are latest-`run_dt`-per-ticker with `run_dt >= <session> 15:30:00 CST`, since one session
+legitimately spans several `run_dt` values; tickers whose `tech_indicators.as_of_date` trails
+the cohort are dropped, matching the UI's default "Latest close date only".
+
+**`scan_gate()` refuses to send** when no snapshot exists, when its `session` is not the session
+being reported (a *complete* scan of the wrong day is the dangerous case — it passes a count
+check while being entirely stale), or when fewer than `SCAN_MIN_TICKERS = 2000` tickers have
+results. The scan typically finishes ~17:15 ET, so the 16:45 slot skips it and 17:30 sends;
+a scan still running at 17:30 fails the gate, `_auto_scan_poll` resumes the remainder, and
+18:30 or 20:00 sends. `--force` bypasses the count but never the session mismatch.
+
+**`sent_sessions.txt` is keyed per report** — `"<session> <report>"`. This is load-bearing: with
+a single bare-date ledger, the close email's mark made the next four slots skip *everything*, so
+a scan email that was not ready at 16:45 could never go out. A bare date is a pre-October-2026
+line and still counts as `close`. Archives are `{session}_{report}.html`, so the no-clobber size
+check compares like with like. `run_state.json` keeps its original top-level shape (so the
+sidebar is unaffected) and adds a `reports` breakdown. A run where the close email sends and the
+scan email throws leaves the scan unsent-but-retryable, which is the entire point of the
+per-report key.
+
+`--no-scan` / `--scan-only` exist for testing. The plist is unchanged: both reports are
+idempotent per session, so the existing five slots handle them.
 
 **Daily % change comes from the quote endpoint, never the daily bars.**
 `v7/finance/quote`'s `regularMarketChangePercent` carries the exchange's own previous close.

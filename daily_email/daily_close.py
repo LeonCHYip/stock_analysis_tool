@@ -87,6 +87,15 @@ RUN_STATE = REPORTS_DIR / "run_state.json"
 # read coherently against previous days, and nothing else in this file survives
 # a run, so the previous sessions are fed back into the prompt from here.
 NARRATIVE_STORE = REPORTS_DIR / "soxl_narrative.json"
+# Snapshot of the 16:30 auto-scan's own results, exported by app.py (which holds
+# the only writable DuckDB connection) so the scan email never touches the DB.
+SCAN_CACHE = REPORTS_DIR / "scan_cache.json"
+# A top-10 drawn from a half-finished scan is not the top 10 of anything. The
+# universe is ~2,530 and ~16 names fail Yahoo daily, so this floor rejects a
+# partial run without tripping on normal failures.
+SCAN_MIN_TICKERS = 2000
+SCAN_N = 10                 # rows per list
+SCAN_DVOL_CAP_MIN_PCT = 2.0  # "turnover > 2%/day" for the second list
 NARRATIVE_KEEP = 10          # sessions retained on disk
 NARRATIVE_CONTEXT = 3        # sessions fed into the prompt
 
@@ -316,6 +325,158 @@ def load_large_cap_universe(con) -> dict[str, dict]:
     }
     _write_universe_cache(universe)
     return universe
+
+
+_SCAN_SCORE_COLS = [
+    "T1_sub_3m_price", "T1_sub_3m_vol", "T1_sub_12m_price", "T1_sub_12m_vol",
+    "T2_sub_3m_price", "T2_sub_3m_vol", "T2_sub_12m_price", "T2_sub_12m_vol",
+    "T3_sub_ma10_20", "T3_sub_ma20_50", "T3_sub_ma50_150", "T3_sub_ma150_200",
+    "T4_sub_has_big_up", "T4_sub_no_big_down",
+    "F1_sub_q_rev", "F1_sub_q_eps", "F2_sub_a_rev", "F2_sub_a_eps",
+    "F3_sub_q_rev_yoy", "F3_sub_q_eps_yoy", "F4_sub_a_rev_yoy", "F4_sub_a_eps_yoy",
+    "F5", "F6",
+]
+
+
+def scan_session_cutoff(session: str) -> str:
+    """The run_dt below which a scan row belongs to an earlier session.
+
+    15:30 CST == 16:30 ET, the same instant _auto_scan_poll uses to decide what
+    still needs scanning (app.py). run_dt is a zero-padded
+    "YYYY-MM-DD HH:MM:SS CST" string, so a plain string compare is chronological.
+    """
+    return f"{session} 15:30:00 CST"
+
+
+def refresh_scan_cache(con, session: str | None = None,
+                       n_universe: int = 0) -> dict:
+    """Export the auto-scan's results to scan_cache.json. Returns the metadata.
+
+    Called by app.py, not by the newsletter: scan rows live only in DuckDB and
+    open_db() returns None whenever Streamlit is running -- which is exactly
+    when a scan exists. app.py already holds the connection, so it exports on
+    the subprocess's behalf, the same arrangement as refresh_universe_cache().
+
+    Nothing is re-scanned or re-scored here. The score is
+    scoring.compute_score() over the same PASS/FAIL strings the UI reads, so the
+    email and the screen cannot disagree.
+    """
+    import scoring
+
+    session = session or mc.last_completed_trading_day()
+    cutoff = scan_session_cutoff(session)
+    meta = {"as_of": mc.et_today().isoformat(), "session": session,
+            "n_scanned_session": 0, "n_universe": n_universe, "run_dt_max": None,
+            "close_date": None, "rows": {}}
+    if con is None:
+        return meta
+
+    cols = ", ".join(f"r.{c}" for c in _SCAN_SCORE_COLS)
+    try:
+        rows = con.execute(f"""
+            WITH latest AS (
+                SELECT ticker, MAX(run_dt) AS run_dt FROM analysis_runs GROUP BY ticker
+            ),
+            runs AS (
+                SELECT a.* FROM analysis_runs a
+                JOIN latest l ON a.ticker = l.ticker AND a.run_dt = l.run_dt
+                WHERE a.run_dt >= ?
+            ),
+            tech AS (
+                SELECT t.ticker, t.as_of_date, t.avg_dollar_vol_20d
+                FROM tech_indicators t
+                JOIN (SELECT ticker, MAX(as_of_date) AS d FROM tech_indicators
+                      GROUP BY ticker) m
+                  ON t.ticker = m.ticker AND t.as_of_date = m.d
+            ),
+            fund AS (
+                SELECT f.ticker,
+                       COALESCE(TRY(json_extract_string(f.raw_info_json, '$.longName')),
+                                TRY(json_extract_string(f.raw_info_json, '$.shortName'))) AS name,
+                       TRY(json_extract_string(f.raw_info_json, '$.sector'))   AS sector,
+                       TRY(json_extract_string(f.raw_info_json, '$.industry')) AS industry,
+                       f.market_cap
+                FROM fundamentals f
+                JOIN (SELECT ticker, MAX(fetch_date) AS fd FROM fundamentals
+                      GROUP BY ticker) lf
+                  ON f.ticker = lf.ticker AND f.fetch_date = lf.fd
+            )
+            SELECT r.ticker, {cols}, r.market_cap, r.run_dt,
+                   t.as_of_date, t.avg_dollar_vol_20d,
+                   fd.name, fd.sector, fd.industry, fd.market_cap
+            FROM runs r
+            LEFT JOIN tech t  ON r.ticker = t.ticker
+            LEFT JOIN fund fd ON r.ticker = fd.ticker
+        """, [cutoff]).fetchall()
+    except Exception as exc:
+        log(f"WARN: scan export query failed ({type(exc).__name__}: {exc}).")
+        return meta
+
+    names = (["ticker"] + _SCAN_SCORE_COLS
+             + ["market_cap", "run_dt", "as_of_date", "avg_dollar_vol_20d",
+                "f_name", "f_sector", "f_industry", "f_market_cap"])
+
+    out: dict[str, dict] = {}
+    run_dt_max = None
+    for raw in rows:
+        d = dict(zip(names, raw))
+        t = d["ticker"]
+        cap = _safe(d["market_cap"]) or _safe(d["f_market_cap"])
+        dvol = _safe(d["avg_dollar_vol_20d"])
+        # Mirrors app.py's "Avg $Vol 20D / Mkt Cap%" exactly, including the
+        # round(..., 4) and the falsy guard, so the two cannot disagree.
+        dvol_cap = round(dvol / cap * 100, 4) if (dvol and cap) else None
+        out[t] = {
+            "score":    scoring.compute_score(d),
+            "t_score":  scoring.compute_tech_score(d),
+            "f_score":  scoring.compute_fund_score(d),
+            "market_cap": cap,
+            "sector":   d["f_sector"] or "",
+            "industry": d["f_industry"] or "",
+            "name":     d["f_name"] or "",
+            "dvol_cap_pct": dvol_cap,
+            "run_dt":   d["run_dt"],
+            # DuckDB returns a datetime.date here; json.dumps refuses it.
+            "as_of_date": str(d["as_of_date"]) if d["as_of_date"] else None,
+        }
+        if run_dt_max is None or (d["run_dt"] or "") > run_dt_max:
+            run_dt_max = d["run_dt"]
+
+    # The UI's default "Latest close date only": drop tickers whose newest tech
+    # row is behind the cohort, so a stale row cannot top the ranking.
+    closes = [r["as_of_date"] for r in out.values() if r["as_of_date"]]
+    close_date = max(closes) if closes else None
+    if close_date:
+        stale = [t for t, r in out.items() if r["as_of_date"] != close_date]
+        for t in stale:
+            del out[t]
+        if stale:
+            log(f"  scan export: dropped {len(stale)} ticker(s) whose tech data "
+                f"predates {close_date}")
+
+    meta.update({"n_scanned_session": len(out), "run_dt_max": run_dt_max,
+                 "close_date": close_date, "rows": out})
+    try:
+        REPORTS_DIR.mkdir(exist_ok=True)
+        tmp = SCAN_CACHE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(meta), encoding="utf-8")
+        tmp.replace(SCAN_CACHE)
+        log(f"  scan export: {len(out)} ticker(s) for session {session} "
+            f"(close {close_date}, run {run_dt_max})")
+    except Exception as exc:
+        log(f"WARN: could not write the scan cache ({type(exc).__name__}: {exc}).")
+    return meta
+
+
+def read_scan_cache() -> dict:
+    """The exported scan, or an empty shell. Never raises."""
+    try:
+        blob = json.loads(SCAN_CACHE.read_text(encoding="utf-8"))
+        if isinstance(blob.get("rows"), dict):
+            return blob
+    except Exception:
+        pass
+    return {}
 
 
 def load_prices_from_db(con, tickers: list[str], session: str) -> dict[str, dict]:
@@ -1389,7 +1550,8 @@ def _narrative_text(ctx: dict) -> list[str]:
 
 
 def _metrics_table(groups: list[tuple[str, list[dict]]], *, show_cap: bool,
-                   sub_key: str = "") -> str:
+                   sub_key: str = "", show_score: bool = False,
+                   show_dvol_cap: bool = False) -> str:
     """Overview table at the head of a section: the numbers, with no prose.
 
     Lets the reader scan every mover's daily move against its 5d/3m/1y price and
@@ -1400,7 +1562,12 @@ def _metrics_table(groups: list[tuple[str, list[dict]]], *, show_cap: bool,
     `groups` is [(label, movers)], rendered as labelled bands in one table so
     winners and losers stay directly comparable.
     """
-    cols = [("Ticker", ""), ("Chg", "r"), ("Px 5d/3m/1y", "r"), ("Vol 5d/3m/1y", "r")]
+    cols = [("Ticker", "")]
+    if show_score:
+        cols.append(("Score", "r"))
+    cols += [("Chg", "r"), ("Px 5d/3m/1y", "r"), ("Vol 5d/3m/1y", "r")]
+    if show_dvol_cap:
+        cols.append(("$Vol/Cap", "r"))
     if show_cap:
         cols.append(("Cap", "r"))
     head = "".join(f'<th class="th {al}">{h}</th>' for h, al in cols)
@@ -1414,12 +1581,18 @@ def _metrics_table(groups: list[tuple[str, list[dict]]], *, show_cap: bool,
             sub = _esc(m.get(sub_key) or "") if sub_key else ""
             if sub_key == "sector" and m.get("industry"):
                 sub = f'{sub} &rsaquo; {_esc(m["industry"])}'
+            _sc = m.get("score")
+            _dv = m.get("dvol_cap_pct")
             body.append(
                 f'<tr><td class="tc"><span class="tk">{_esc(m["ticker"])}</span>'
                 + (f'<div class="sg">{sub}</div>' if sub else "") + '</td>'
-                f'<td class="tc r">{_pct_html(m["pct_change"])}</td>'
+                + (f'<td class="tc r b">{"&mdash;" if _sc is None else f"{_sc:.1f}"}</td>'
+                   if show_score else "")
+                + f'<td class="tc r">{_pct_html(m["pct_change"])}</td>'
                 f'<td class="tc r">{_trio([m.get("px_5d"), m.get("px_3m"), m.get("px_1y")])}</td>'
                 f'<td class="tc r">{_trio([m.get("vol_5d"), m.get("vol_3m"), m.get("vol_1y")])}</td>'
+                + (f'<td class="tc r">{"&mdash;" if _dv is None else f"{_dv:.2f}%"}</td>'
+                   if show_dvol_cap else "")
                 + (f'<td class="tc r">{_millify(m.get("market_cap"))}</td>' if show_cap else "")
                 + '</tr>')
     if not body:
@@ -1567,20 +1740,204 @@ MSG_BUDGET_BYTES = 95_000
 TEXT_ARTICLES = 2
 
 
-def render_within_budget(ctx: dict) -> tuple[str, str]:
-    """Render both parts, trimming articles per mover until they fit."""
+def render_within_budget(ctx: dict, html_fn=None, text_fn=None,
+                         label: str = "render") -> tuple[str, str]:
+    """Render both parts, trimming articles per mover until they fit.
+
+    The render functions are parameters so the close and scan reports share one
+    trimming loop; each report has its own budget to spend, since they are sent
+    as separate messages.
+    """
+    html_fn = html_fn or render_html
+    text_fn = text_fn or render_text
     html = text = ""
     for cap in (6, 5, 4, 3, 2, 1):
         ctx["render_articles"] = cap
-        html, text = render_html(ctx), render_text(ctx)
+        html, text = html_fn(ctx), text_fn(ctx)
         size = len(html.encode()) + len(text.encode())
         if size <= MSG_BUDGET_BYTES:
-            log(f"  render: {size:,} bytes at {cap} article(s) per mover "
+            log(f"  {label}: {size:,} bytes at {cap} article(s) per mover "
                 f"(budget {MSG_BUDGET_BYTES:,})")
             return html, text
-    log(f"WARN: message is {len(html.encode()) + len(text.encode()):,} bytes even "
+    log(f"WARN: {label} is {len(html.encode()) + len(text.encode()):,} bytes even "
         f"at one article per mover -- Gmail will probably clip it.")
     return html, text
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Scan report (second email)
+# ─────────────────────────────────────────────────────────────────────────────
+def select_scan_lists(blob: dict) -> tuple[list[dict], list[dict]]:
+    """(top N by score, top N by score with turnover > 2%/day).
+
+    Ties break ticker-alphabetically, which is what the UI does: its score sort
+    ranks with method="min" over rows already ordered run_dt DESC, ticker ASC.
+    Mirroring it means the email and the screen list the same names in the same
+    order.
+    """
+    rows = []
+    for t, r in (blob.get("rows") or {}).items():
+        d = dict(r)
+        d["ticker"] = t
+        rows.append(d)
+
+    # -score first so higher scores lead, then ticker ascending for ties.
+    rows.sort(key=lambda r: (-(r.get("score") or 0.0), r["ticker"]))
+    top = rows[:SCAN_N]
+
+    liquid = [r for r in rows
+              if (r.get("dvol_cap_pct") or 0.0) > SCAN_DVOL_CAP_MIN_PCT]
+    return top, liquid[:SCAN_N]
+
+
+def scan_tie_note(rows: list[dict], shown: list[dict]) -> str:
+    """Say so when the cut-off score is shared by more names than fit.
+
+    The score is a coarse lattice (2.5/5-point steps over 2,500 tickers), so a
+    top-10 routinely slices through a tie and the last places are decided
+    alphabetically. Silently showing 10 of 40 equal scorers would imply a
+    ranking that does not exist.
+    """
+    if not shown or len(shown) < SCAN_N:
+        return ""
+    cut = shown[-1].get("score")
+    if cut is None:
+        return ""
+    tied = sum(1 for r in rows if r.get("score") == cut)
+    rank_of_cut = sum(1 for r in shown if r.get("score") == cut)
+    if tied <= rank_of_cut:
+        return ""
+    return (f"{tied} tickers scored {cut:.1f}; the {rank_of_cut} shown at that "
+            f"score are the alphabetically first, as in the app")
+
+
+def scan_gate(blob: dict, session: str, force: bool = False) -> str | None:
+    """None when the scan report may be sent, else the reason it may not.
+
+    A top-10 drawn from a half-finished scan is not the top 10 of anything, and
+    a COMPLETE scan of the wrong day is worse still -- it passes a count check
+    while being entirely stale. Both are refused.
+    """
+    if not blob or not blob.get("rows"):
+        return ("no scan results exported -- open the Streamlit app so the "
+                "16:30 auto-scan can run")
+    if blob.get("session") != session:
+        return (f"scan data is for session {blob.get('session')}, not {session}")
+    n = int(blob.get("n_scanned_session") or 0)
+    if n < SCAN_MIN_TICKERS and not force:
+        return (f"scan is incomplete: {n} ticker(s) have results for {session}, "
+                f"below the {SCAN_MIN_TICKERS} minimum")
+    return None
+
+
+def build_scan_ctx(blob: dict, session: str, top: list[dict],
+                   liquid: list[dict], reasons: dict[str, list[str]]) -> dict:
+    """Assemble the scan report. Pure shaping -- no selection, no fetching.
+
+    `top`/`liquid` come back from build_report already carrying quotes, 5d/3m/1y
+    horizons and news, because they rode the close report's calls.
+    """
+    try:
+        headline_date = datetime.strptime(session, "%Y-%m-%d").strftime("%a %d %b %Y")
+    except ValueError:
+        headline_date = session
+
+    n = int(blob.get("n_scanned_session") or 0)
+    n_uni = int(blob.get("n_universe") or 0)
+    all_rows = [{"ticker": t, **r} for t, r in (blob.get("rows") or {}).items()]
+    return {
+        "session": session,
+        "tie_note_top": scan_tie_note(all_rows, top),
+        "tie_note_liquid": scan_tie_note(
+            [r for r in all_rows
+             if (r.get("dvol_cap_pct") or 0.0) > SCAN_DVOL_CAP_MIN_PCT], liquid),
+        "headline_date": headline_date,
+        "generated_at": datetime.now(CST).strftime("%Y-%m-%d %H:%M CST"),
+        "top": top, "liquid": liquid,
+        "n_scanned": n, "n_universe": n_uni,
+        "run_dt_max": blob.get("run_dt_max"),
+        "close_date": blob.get("close_date"),
+        "reasons": reasons,
+        "subject": f"Daily Scan — {headline_date}",
+    }
+
+
+def _scan_sections(ctx: dict) -> list[tuple[str, str, list[dict], str]]:
+    """(heading, subtitle, rows, tie note) per list, so HTML and text stay in step."""
+    return [
+        (f"1. Top {SCAN_N} by Score",
+         f'{ctx["n_scanned"]:,} tickers scanned · close {ctx["close_date"]}',
+         ctx["top"], ctx.get("tie_note_top", "")),
+        (f"2. Top {SCAN_N} by Score — turnover > {SCAN_DVOL_CAP_MIN_PCT:g}%/day",
+         f'20-day average dollar volume above {SCAN_DVOL_CAP_MIN_PCT:g}% of market cap',
+         ctx["liquid"], ctx.get("tie_note_liquid", "")),
+    ]
+
+
+def render_scan_html(ctx: dict) -> str:
+    n_art = ctx.get("render_articles", 6)
+    p = ['<!doctype html><html><head><meta charset="utf-8">'
+         '<meta name="viewport" content="width=device-width,initial-scale=1">'
+         f'<title>Daily Scan {_esc(ctx["headline_date"])}</title>'
+         f'<style>{_CSS}</style></head><body><div class="w">']
+    p.append(f'<div class="hd">Daily Scan</div>'
+             f'<div class="sb">{_esc(ctx["headline_date"])} &middot; '
+             f'{ctx["n_scanned"]:,} of {ctx["n_universe"]:,} tickers &middot; '
+             f'generated {_esc(ctx["generated_at"])}</div>')
+
+    for title, sub, rows, note in _scan_sections(ctx):
+        p.append(_h2(title, sub))
+        if not rows:
+            p.append('<div class="nd">no tickers met this screen</div>')
+            continue
+        p.append(_metrics_table([("", rows)], show_cap=True, sub_key="sector",
+                                show_score=True, show_dvol_cap=True))
+        if note:
+            p.append(f'<div class="fn">{_esc(note)}</div>')
+        p.append(_mover_rows(rows, ctx["reasons"], n_art))
+
+    p.append(f'<div class="ft">'
+             f'Scores are the tool\'s own 10-indicator composite (0&ndash;100), read '
+             f'from the {_esc(str(ctx["run_dt_max"]))} scan &mdash; nothing is re-scanned '
+             f'for this email. $Vol/Cap is the 20-day average dollar volume as a '
+             f'percentage of market cap. 5d/3m/1y price is a spot change; volume '
+             f'compares the window average against the preceding window. '
+             f'Headlines from Google News (last 48h). '
+             f'Informational only &mdash; not investment advice.</div></div>'
+             f'</body></html>')
+    return "".join(p)
+
+
+def render_scan_text(ctx: dict) -> str:
+    L = [f'DAILY SCAN -- {ctx["headline_date"]}',
+         f'{ctx["n_scanned"]:,} of {ctx["n_universe"]:,} tickers · '
+         f'close {ctx["close_date"]} · run {ctx["run_dt_max"]}',
+         f'generated {ctx["generated_at"]}']
+    for title, sub, rows, note in _scan_sections(ctx):
+        L += ["", title.upper(), sub, "-" * 46]
+        if note:
+            L.append(f"({note})")
+        if not rows:
+            L.append("no tickers met this screen")
+            continue
+        for r in rows:
+            _sc = r.get("score")
+            L.append(f'{r["ticker"]:<7}{"" if _sc is None else f"{_sc:5.1f}"}  '
+                     f'{"" if r.get("pct_change") is None else f"{r['pct_change']:+7.2f}%"}  '
+                     f'{r.get("sector") or "n/a"} / {r.get("industry") or "n/a"}')
+            hz = _horizon_text(r)
+            if hz:
+                L.append(f'         {hz}')
+            _dv = r.get("dvol_cap_pct")
+            if _dv is not None:
+                L.append(f'         $Vol/Cap {_dv:.2f}%')
+            for i, reason in enumerate(ctx["reasons"].get(r["ticker"]) or [], 1):
+                L.append(f'         {i}. {reason}')
+            for h in (r.get("news") or [])[:TEXT_ARTICLES]:
+                L.append(f'         - {h["title"]} ({h["publisher"]}, {h["age"]}) {h["link"]}')
+    L += ["", "Scores read from the tool's own scan; nothing re-scanned for this email.",
+          "Informational only -- not investment advice."]
+    return "\n".join(L)
 
 
 def render_text(ctx: dict) -> str:
@@ -1709,7 +2066,17 @@ def get_moves(con, tickers: list[str], session: str, label: str) -> dict[str, di
 
 def build_report(quotes: dict, equity_asof: str, alt_asof: str,
                  news_hours: int = 48, skip_news: bool = False,
-                 max_articles: int = 6) -> dict:
+                 max_articles: int = 6, scan_blob: dict | None = None) -> dict:
+    """Build the close report, and -- when scan_blob is supplied -- enrich the
+    scan report's rows from the SAME news and horizon calls.
+
+    The scan email is a second message, but deliberately not a second run:
+    news_fetcher shares one body-fetch pool across every ticker under a single
+    wall-clock deadline, which is the only reason it finishes in time.
+    """
+    scan_top, scan_liquid = select_scan_lists(scan_blob) if scan_blob else ([], [])
+    scan_rows = list({r["ticker"]: r for r in scan_top + scan_liquid}.values())
+
     con = open_db()
     try:
         universe = load_large_cap_universe(con)
@@ -1728,7 +2095,12 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
 
     con2 = open_db()
     try:
-        soxx_quotes = get_moves(con2, holdings, equity_asof, "soxx")
+        # Scan tickers ride the SOXX quote call: top scorers are drawn from all
+        # 2,530 scanned names, so many sit below the $10B sweep's floor and
+        # would otherwise have no daily move at all.
+        _board = sorted(set(holdings) | {r["ticker"] for r in scan_rows})
+        soxx_quotes = get_moves(con2, _board, equity_asof,
+                                "soxx+scan" if scan_rows else "soxx")
         cap_quotes = get_moves(con2, sorted(universe), equity_asof, "large-cap")
     finally:
         if con2 is not None:
@@ -1742,6 +2114,8 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     # get a real company name for the news query and the reason prompt.
     soxx_rows = []
     for t, rec in soxx_quotes.items():
+        if t not in holdings:
+            continue                      # a scan ticker sharing the quote call
         rec = dict(rec)
         meta = soxx_meta.get(t) or universe.get(t) or {}
         for k in ("name", "sector", "industry"):
@@ -1780,8 +2154,15 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     soxl = quotes.get("SOXL") or {}
     soxl_rsi, soxl_rsi_date = fetch_soxl_rsi(equity_asof, soxl.get("close"))
 
+    # The scan cache carries no prices, so the daily move comes from the quote
+    # sweep above -- which is why the scan tickers were added to it.
+    for row in scan_rows:
+        q = soxx_quotes.get(row["ticker"]) or cap_quotes.get(row["ticker"]) or {}
+        row["close"] = q.get("close")
+        row["pct_change"] = q.get("pct_change")
+
     # 5d/3m/1y for everything that gets rendered, in one download.
-    rendered = winners + losers + soxx_up + soxx_down
+    rendered = winners + losers + soxx_up + soxx_down + scan_rows
     horizon_tickers = {m["ticker"] for m in rendered}
     horizons = fetch_multi_horizon(sorted(horizon_tickers))
     attach_horizons(rendered, horizons)
@@ -1796,7 +2177,7 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     reasons: dict[str, list[str]] = {}
     reasons_failed = False
     narrative = {"themes": [], "prior_sessions": []}
-    summarised = winners + losers + soxx_up + soxx_down
+    summarised = winners + losers + soxx_up + soxx_down + scan_rows
     if skip_news:
         log("news: skipped (--no-news)")
         for m in summarised + soxx_rows:
@@ -1865,6 +2246,7 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
         "soxx_up": soxx_up, "soxx_down": soxx_down, "narrative": narrative,
         "holdings_n": len(holdings), "holdings_asof": holdings_asof(),
         "winners": winners, "losers": losers, "reasons": reasons,
+        "scan_top": scan_top, "scan_liquid": scan_liquid,
         "universe_n": len(universe),
         "unavailable_n": unavailable,
         "problems": problems,
@@ -1873,18 +2255,41 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     }
 
 
-def already_sent(session: str) -> bool:
+# The two reports this module can send. Each is tracked independently in
+# sent_sessions.txt: without that, the close email's mark would make the next
+# four slots skip everything, and a scan email that was not ready at 16:45
+# could never go out at all.
+REPORTS = ("close", "scan")
+
+
+def _sent_pairs() -> set[tuple[str, str]]:
+    """Parse sent_sessions.txt into {(session, report)}.
+
+    Lines are "<session> <report>"; a bare "<session>" is a pre-October-2026
+    line from when only the close report existed, and must keep counting as
+    close or the next run re-sends every past session.
+    """
+    out: set[tuple[str, str]] = set()
     try:
-        return session in SENT_LOG.read_text(encoding="utf-8").split()
+        for line in SENT_LOG.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            out.add((parts[0], parts[1] if len(parts) > 1 else "close"))
     except Exception:
-        return False
+        pass
+    return out
 
 
-def mark_sent(session: str) -> None:
+def already_sent(session: str, report: str = "close") -> bool:
+    return (session, report) in _sent_pairs()
+
+
+def mark_sent(session: str, report: str = "close") -> None:
     try:
         REPORTS_DIR.mkdir(exist_ok=True)
         with SENT_LOG.open("a", encoding="utf-8") as fh:
-            fh.write(f"{session}\n")
+            fh.write(f"{session} {report}\n")
     except Exception as exc:
         log(f"WARN: could not record sent session ({type(exc).__name__}: {exc}).")
 
@@ -1902,12 +2307,17 @@ def _flush_log() -> None:
 
 
 def _write_run_state(outcome: str, session: str | None,
-                     detail: str = "", exit_code: int = 0) -> None:
+                     detail: str = "", exit_code: int = 0,
+                     reports: dict | None = None) -> None:
     """Record how this run ended, for the Streamlit sidebar to read.
 
     outcome is "sent", "skipped" or "error". Written on every exit path, and
     from the __main__ guard when main() raises, so a crashed run leaves a trace
     even though it never reached _flush_log().
+
+    The top-level fields still describe the RUN as a whole, so the existing
+    sidebar keeps working unchanged. `reports` adds the per-report breakdown
+    ({"close": {...}, "scan": {...}}) now that one run can send two emails.
     """
     try:
         REPORTS_DIR.mkdir(exist_ok=True)
@@ -1919,6 +2329,7 @@ def _write_run_state(outcome: str, session: str | None,
             "detail": detail,
             "exit_code": exit_code,
             "argv": sys.argv[1:],
+            "reports": reports or {},
         }, indent=2), encoding="utf-8")
         tmp.replace(RUN_STATE)
     except Exception:
@@ -1926,11 +2337,11 @@ def _write_run_state(outcome: str, session: str | None,
 
 
 def _finish(outcome: str, session: str | None, detail: str = "",
-            exit_code: int = 0) -> int:
+            exit_code: int = 0, reports: dict | None = None) -> int:
     """Flush the log and record the run state together. Every return in main()
     goes through here so the two can never disagree."""
     _flush_log()
-    _write_run_state(outcome, session, detail, exit_code)
+    _write_run_state(outcome, session, detail, exit_code, reports)
     return exit_code
 
 
@@ -1961,6 +2372,10 @@ def main() -> int:
                     help="audit soxx_holdings.txt and exit")
     ap.add_argument("--articles", type=int, default=6,
                     help="max articles fetched per mover (default 6)")
+    ap.add_argument("--no-scan", action="store_true",
+                    help="skip the Daily Scan email (close report only)")
+    ap.add_argument("--scan-only", action="store_true",
+                    help="skip the close report (Daily Scan email only)")
     args = ap.parse_args()
 
     if args.check_holdings:
@@ -1992,13 +2407,33 @@ def main() -> int:
         log("No completed trading session in the calendar lookback. Nothing sent.")
         return _finish("skipped", None, "no completed session in lookback")
 
-    # Cheap duplicate check first: a no-op attempt now costs no HTTP at all,
-    # instead of the ~5s probe it used to spend before reaching the same answer.
-    # Four of the five daily slots normally land here.
-    if args.email and already_sent(last_done) and not args.force:
-        log(f"Session {last_done} was already emailed -- nothing sent. "
-            f"Use --force to send it again.")
-        return _finish("skipped", last_done, "already emailed")
+    # ── What is still pending for this session? ──────────────────────────────
+    # Two independent emails now, so "already sent" is two questions. Checked
+    # before any HTTP: a no-op attempt costs nothing, and four of the five daily
+    # slots normally land here.
+    scan_blob = read_scan_cache()
+    scan_reason = ("disabled (--no-scan)" if args.no_scan
+                   else scan_gate(scan_blob, last_done, args.force))
+
+    def _pending(report: str, wanted: bool) -> bool:
+        if not wanted:
+            return False
+        if not args.email:
+            return True            # build-only mode archives both reports
+        return args.force or not already_sent(last_done, report)
+
+    close_pending = _pending("close", not args.scan_only)
+    scan_pending = _pending("scan", scan_reason is None)
+
+    if scan_reason and not args.no_scan:
+        log(f"scan report: {scan_reason}")
+
+    if not close_pending and not scan_pending:
+        log(f"Session {last_done}: nothing left to send "
+            f"(close={'sent' if already_sent(last_done, 'close') else 'n/a'}, "
+            f"scan={'sent' if already_sent(last_done, 'scan') else scan_reason or 'n/a'}). "
+            f"Use --force to send again.")
+        return _finish("skipped", last_done, "nothing pending")
 
     if last_done != today:
         log(f"Catching up: last completed session {last_done} has not been sent "
@@ -2024,14 +2459,27 @@ def main() -> int:
 
     # session (the bar date Yahoo actually served) can differ from last_done, so
     # this is not redundant with the check above.
-    if args.email and already_sent(session) and not args.force:
-        log(f"Session {session} was already emailed -- nothing sent. "
-            f"Use --force to send it again.")
-        return _finish("skipped", session, "already emailed")
+    if args.email and not args.force:
+        if close_pending and already_sent(session, "close"):
+            close_pending = False
+        if scan_pending and already_sent(session, "scan"):
+            scan_pending = False
+        if not close_pending and not scan_pending:
+            log(f"Session {session} was already emailed -- nothing sent. "
+                f"Use --force to send it again.")
+            return _finish("skipped", session, "already emailed")
+    # The scan cache is keyed on a session too; re-gate now that we know which
+    # one Yahoo served, so a cache for the wrong day cannot slip through.
+    if scan_pending and not args.no_scan:
+        _r = scan_gate(scan_blob, session, args.force)
+        if _r:
+            log(f"scan report: {_r}")
+            scan_pending = False
 
     ctx = build_report(quotes, equity_asof, alt_asof,
                        news_hours=args.news_hours, skip_news=args.no_news,
-                       max_articles=args.articles)
+                       max_articles=args.articles,
+                       scan_blob=scan_blob if scan_pending else None)
     # Defer a degraded build while there are still evening slots left today (ET);
     # the next-morning catch-up run sends whatever it gets, with a banner, so a
     # bad night can delay a session but never lose it.
@@ -2040,35 +2488,73 @@ def main() -> int:
             f"retry on the next scheduled run. Use --force to send anyway.")
         return _finish("skipped", session, "incomplete: " + "; ".join(ctx["problems"]))
 
-    html_body, text_body = render_within_budget(ctx)
+    def _archive(report: str, html_body: str) -> Path:
+        """Write the archive, never replacing a richer report with a thinner one
+        (a retry that lost its news destroyed a good report once already). The
+        filename carries the report, so the two cannot clobber each other."""
+        REPORTS_DIR.mkdir(exist_ok=True)
+        out = REPORTS_DIR / f"{session}_{report}.html"
+        if out.exists() and out.stat().st_size > len(html_body.encode()) and not args.force:
+            log(f"keeping existing {out.name} ({out.stat().st_size:,} bytes) -- "
+                f"this run produced less ({len(html_body):,}).")
+        else:
+            out.write_text(html_body, encoding="utf-8")
+            log(f"saved {out}  ({len(html_body):,} bytes, {time.time() - t0:.0f}s)")
+        return out
 
-    REPORTS_DIR.mkdir(exist_ok=True)
-    out = REPORTS_DIR / f"{session}_close.html"
-    # Never replace a richer archived report with a thinner one (e.g. a retry
-    # that lost its news) -- that destroyed a good report once already.
-    if out.exists() and out.stat().st_size > len(html_body.encode()) and not args.force:
-        log(f"keeping existing {out.name} ({out.stat().st_size:,} bytes) -- "
-            f"this run produced less ({len(html_body):,}).")
-    else:
-        out.write_text(html_body, encoding="utf-8")
-        log(f"saved {out}  ({len(html_body):,} bytes, {time.time() - t0:.0f}s)")
-
-    status, outcome, detail = 0, "built", ""
-    if args.email:
+    def _send(report: str, subject: str, html_body: str, text_body: str,
+              sender_name: str) -> dict:
+        """Send one report and mark only that report. A failure here must leave
+        the OTHER report's state untouched, which is the whole reason
+        sent_sessions.txt is keyed per report."""
+        if not args.email:
+            return {"outcome": "built", "detail": "", "exit_code": 0}
         try:
             import mailer
-            to = mailer.send_html(ctx["subject"], html_body, text_body)
-            mark_sent(session)
-            log(f"emailed to {to} (session {session})")
-            outcome, detail = "sent", to
+            to = mailer.send_html(subject, html_body, text_body,
+                                  sender_name=sender_name)
+            mark_sent(session, report)
+            log(f"emailed {report} to {to} (session {session})")
+            return {"outcome": "sent", "detail": to, "exit_code": 0}
         except Exception as exc:
-            log(f"ERROR: {exc}")
-            status, outcome, detail = 1, "error", str(exc)
+            log(f"ERROR: {report} send failed: {exc}")
+            return {"outcome": "error", "detail": str(exc), "exit_code": 1}
+
+    reports: dict[str, dict] = {}
+    status = 0
+    out = None
+
+    if close_pending:
+        html_body, text_body = render_within_budget(ctx)
+        out = _archive("close", html_body)
+        reports["close"] = _send("close", ctx["subject"], html_body, text_body,
+                                 "Market Close")
+        status = max(status, reports["close"]["exit_code"])
+
+    if scan_pending:
+        scan_ctx = build_scan_ctx(scan_blob, session,
+                                  ctx["scan_top"], ctx["scan_liquid"],
+                                  ctx["reasons"])
+        s_html, s_text = render_within_budget(scan_ctx, render_scan_html,
+                                              render_scan_text, label="scan render")
+        s_out = _archive("scan", s_html)
+        out = out or s_out
+        reports["scan"] = _send("scan", scan_ctx["subject"], s_html, s_text,
+                                "Daily Scan")
+        status = max(status, reports["scan"]["exit_code"])
+
+    # Worst outcome wins for the run as a whole; the per-report detail lives in
+    # reports["close"] / reports["scan"].
+    outcomes = [r["outcome"] for r in reports.values()]
+    outcome = ("error" if "error" in outcomes
+               else "sent" if "sent" in outcomes
+               else "built" if outcomes else "skipped")
+    detail = "; ".join(f'{k}={v["outcome"]}' for k, v in reports.items())
 
     _flush_log()
-    _write_run_state(outcome, session, detail, status)
+    _write_run_state(outcome, session, detail, status, reports)
 
-    if args.open_html:
+    if args.open_html and out is not None:
         webbrowser.open(out.resolve().as_uri())
     return status
 
