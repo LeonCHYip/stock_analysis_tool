@@ -74,7 +74,7 @@ config.py       ← Loads .env; exposes FMP_API_KEY (currently unused)
 | `peers_fetcher.py` | Yahoo Finance `recommendationsbysymbol` endpoint → peer forward PE and P/B. In-memory cache per process. |
 | `ai_analyzer.py` | Calls Gemini 2.5 Flash with a structured prompt. Requires `GEMINI_API_KEY` or `GOOGLE_API_KEY` in `.env`. |
 | `column_catalog.py` | Authoritative column reference used to render the "Column Reference" tab in the UI. **Must be kept in sync** whenever columns are added/renamed in `app.py`. |
-| `scoring.py` | The 0–100 composite score over an `analysis_runs` row. Pure functions, no I/O. Shared by `app.py` and the Daily Scan email so the two can never disagree on a number. |
+| `scoring.py` | Both composite scores. Pure functions, no I/O. (1) The stock 0–100 score over an `analysis_runs` row, shared by `app.py` and the Daily Scan email so the two can never disagree on a number. (2) `compute_trend_score()` — the ETF screener's 0–100 trend score over a `tech_indicators` row, here so `app.py` can score at read time without importing `etf_fetcher`'s yfinance stack. |
 | `market_calendar.py` | NYSE calendar via `pandas_market_calendars`. `et_today()` always returns Eastern-timezone date regardless of user's local clock. |
 | `vpn_switcher.py` | Mullvad CLI wrapper. Used in bulk scan batches to rotate IP between yfinance request groups to reduce rate-limiting. Optional — gracefully skips if `mullvad` not in PATH. |
 | `daily_email/daily_close.py` | Daily post-close email newsletter: index board (incl. gold/crypto), SOXL RSI + constituent movers, and top-10/bottom-10 $10B+ movers with sector, industry, AI reason and 48h news. Fetches **all prices live from yfinance** and opens DuckDB **read-only** for market cap/sector/industry only. Reads shared `config.py` / `market_calendar.py` from the repo root via a `sys.path` append. Scheduled by `daily_email/com.leon.dailyclose.plist`. |
@@ -460,6 +460,87 @@ in 90 s during a real run. Non-transient errors (400s) drop that model immediate
 Roughly 15–20 of the ~930 screened tickers return no Yahoo data on a given day (delistings, buyouts
 and renames the local `fundamentals` table has not caught up with). They are dropped and the count
 is printed in the newsletter footer.
+
+### ETF Screen
+
+**The ETF fetch is MANUAL only.** The only trigger is the Fetch button in the tab
+(blank ticker box = the whole `etfs.txt` universe, ~5,700 names). `_auto_scan_poll`
+at 16:30 ET reads `tickers.txt` only, `_auto_stale_retry` likewise, and the
+newsletter never touches ETFs — so `asset_type='etf'` rows are exactly as stale as
+the last click, and nothing surfaces that staleness but the tab's own "Latest
+close date only" checkbox.
+
+**`_ETF_FETCH_STATE` must live in `scan_state.py`, not `app.py`.** This was the
+primary reason the ETF progress bar never appeared: as an `app.py` module global
+it was wiped by the very rerun `_start_etf_fetch` triggers (it calls `st.rerun()`
+immediately after starting the thread), so every later read got an empty dict.
+All the consequences were silent — no progress bar, `running` always False so the
+Fetch button never disabled and a second click launched a *concurrent* fetch, and
+Stop never rendered, leaving no way to halt a run short of restarting Streamlit.
+The thread itself keeps going (it holds its own references), so a fetch could be
+hammering Yahoo for hours with nothing in the UI to show it. `app.py` now aliases
+`_scan_state.ETF_FETCH`; do not rebind that name to a fresh dict.
+
+**The progress panel must stay OUTSIDE the "Fetch / refresh" expander.** It used
+to be rendered inside it, so clicking Fetch showed nothing at all: the handler
+calls `st.rerun()`, the rerun re-renders the expander with its hard-coded
+`expanded=False`, and the bar, counters and log collapsed out of sight for the
+whole run. The expander now takes `expanded=running` (so Stop stays reachable)
+and `_render_etf_fetch_progress` is called after it — and before the
+`if not etf_tickers: return`, so a first-ever fetch with nothing yet to screen
+still shows progress. The panel reports done/total, %, elapsed, ETA, live
+ok/failed/no-profile counters and the current ticker; `done` stays 0 until the
+first 100-ticker batch lands, so the bar's caption says so explicitly rather
+than looking hung. `run_every=2` reruns only the fragment, so on the
+running→finished transition it fires one `st.rerun(scope="app")` (guarded by a
+`_finish_announced` flag) to refresh the table and re-enable the button.
+
+**Every `log` line also goes to `scan_debug.log`**, under the same `"scan"`
+logger and the same `[etf] ...` prefix convention as `[scan] ...` — one file for
+both. `etf_fetcher` attaches a handler only if none exists, so the Streamlit and
+CLI paths each configure it exactly once in either import order. The in-memory
+log list the UI shows is capped at 500 lines and dies with the process; the file
+is the record that survives a reconnect, a restart or a crash
+(`grep -F '[etf]' scan_debug.log | tail -40`). The run logs a `RUN START`
+banner, a per-batch download line with timing, a heartbeat every `_LOG_EVERY`
+(25) tickers with counters and ETA, `RUN DONE` with totals, and `RUN FAILED`
+with a traceback. Unexpected per-ticker exceptions get a traceback in the file
+only; `ValueError` ("no bulk data"/"no price data") is the ordinary delisting
+case and gets none. Errors are shown in the UI **grouped by message with
+counts** — a rate-limited run otherwise rendered 50 identical
+"429 Too Many Requests" lines, burying the one message that differed.
+
+**The Trend Score is recomputed on every read**, by `app.py`'s
+`_build_etf_record` calling `scoring.compute_trend_score(tech_row)`.
+`tech_indicators.trend_score` is written at fetch time but is only a cache for
+SQL-side sorting, used as a fallback for rows too thin to score. Do not "simplify"
+the UI to read the column: a weight or band change in `scoring.py` would then need
+a full ~5,700-ticker refetch before it showed up. The score's drawdown sub-score
+is **distance below the 52w high** (`pct_from_52w_high`, band 25%); it falls back
+to `max_drawdown_63d` only when there is under a year of history. Until Oct 2026
+it read a `current_drawdown` key that exists nowhere in the codebase, so the
+fallback fired 100% of the time and an ETF that dipped and fully recovered was
+penalised as hard as one sitting at its lows.
+
+**Profile fetches are the slow half and get rate-limited.** `_extract_profile`
+makes 1–2 per-ticker HTTP calls (`.info`, `.funds_data`), all serialised behind the
+global `YF_DL_LOCK` (shared with the stock scan), with no VPN rotation. They retry
+`[5, 10, 20]`s on 401/429/empty-`.info` — empty counts as transient because the
+ticker's OHLCV download already succeeded, so it is live and Yahoo is throttling —
+and a ticker that still fails is counted in `results["profile_failed"]` rather than
+reported as `ok`. Before that a 401 was swallowed per-ticker: the run claimed
+success while Category/Expense/Yield/AUM came back blank for an unknown slice of
+the universe.
+
+Known gaps, not yet addressed: 7 tickers (`ARCC, CSQ, GBDC, MFIC, OCSL, PHYS,
+PSEC`) sit in **both** `tickers.txt` and `etfs.txt`, and `tech_indicators` is PK
+`(ticker, as_of_date)` with `INSERT OR REPLACE`, so whichever fetcher ran last owns
+the row and flips `asset_type` — dropping them from `get_etf_tickers()` after a
+stock scan and from `get_tickers_with_stale_tech()` after an ETF fetch. The score
+also has no leverage/inverse or liquidity awareness, so SOXL/TQQQ structurally
+dominate the momentum and RS sub-scores and a near-untradeable micro-ETF ranks
+beside QQQ. `_ETF_FETCH_STATE` lives in `app.py`, not `scan_state.py`, so a
+Streamlit restart orphans a running fetch thread.
 
 ### tickers.txt
 Large comma-separated file of ~2 500 US tickers used for bulk scan mode. `all_tickers.txt` is a similar list. Neither is actively managed — they are reference lists for the scan queue.

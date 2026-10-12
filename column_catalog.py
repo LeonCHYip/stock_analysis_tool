@@ -501,7 +501,7 @@ COLUMNS = [
     # ── ETF Screen — technicals (tech_indicators, asset_type='etf') ────────────
     # New tech columns are also computed for the ETF screener; several are usable
     # for stocks too once wired into the stock scan.
-    _c("Trend Score",   "ETF Screen (Technical)", _YFD, _SC, "computed", "trend_score",        "float",  "ETF 0–100 composite: MA alignment, momentum, RS-vs-SPY, RSI health, drawdown, volume (etf_fetcher.compute_trend_score)"),
+    _c("Trend Score",   "ETF Screen (Technical)", _YFD, _SC, "computed", "trend_score",        "float",  "ETF 0–100 composite: MA alignment, momentum, RS-vs-SPY, RSI health, drawdown below the 52w high, volume (scoring.compute_trend_score; recomputed on every read, not read from the stored column)"),
     _c("1D %",          "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_1d",             "float%", "Adj-Close return over the last 1 trading day"),
     _c("5D %",          "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_5d",             "float%", "Adj-Close return over the last 5 trading days"),
     _c("10D %",         "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_10d",            "float%", "Adj-Close return over the last 10 trading days"),

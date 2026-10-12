@@ -45,3 +45,20 @@ DATA_VERSION: int = 0
 # launch}. Process-level for the same reason as PROC_SCAN -- a rerun must not
 # reset the attempt cap and relaunch every 5-minute poll.
 AUTO_STALE: dict = {"date": None, "attempts": 0, "last": 0.0}
+
+# ETF screener fetch state, keyed by tab id:
+#   {tab_id: {"thread", "stop", "log", "result", "n", "done", "total",
+#             "ok", "failed", "profile_failed", "ticker", "elapsed", "eta",
+#             "started", "_finish_announced"}}
+# Set by app.py's _start_etf_fetch, read by _render_etf_fetch_progress.
+#
+# Here for exactly the reason in this module's docstring: as a module global in
+# app.py this dict was wiped by the very rerun that _start_etf_fetch triggers
+# (it calls st.rerun() immediately after starting the thread), so the handle to
+# the running fetch was lost one rerun after it began. The consequences were
+# all silent: no progress bar ever appeared, `running` was always False so the
+# Fetch button never disabled and a second click launched a CONCURRENT fetch,
+# and Stop never rendered -- leaving no way to halt a run but restarting
+# Streamlit. The thread itself survives (it holds its own references), which is
+# why a fetch could be hammering Yahoo with nothing in the UI to show it.
+ETF_FETCH: dict[str, dict] = {}

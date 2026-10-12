@@ -7,7 +7,7 @@ For each ETF ticker this:
      technical_fetcher._compute_all_indicators;
   2. adds SPY relative-strength / beta / correlation
      (technical_fetcher.compute_benchmark_rs) — SPY is downloaded once per run;
-  3. computes a 0–100 composite trend_score (compute_trend_score);
+  3. computes a 0–100 composite trend_score (scoring.compute_trend_score);
   4. stores technicals in tech_indicators with asset_type='etf', and fund
      fundamentals (expense ratio, AUM, category, yield, trailing returns,
      asset-class splits, sector weights, top holdings) in etf_profile.
@@ -23,9 +23,12 @@ Usage:
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
+import traceback
 from datetime import timedelta
+from pathlib import Path
 
 import pandas as pd
 import yfinance as yf
@@ -38,129 +41,128 @@ from market_calendar import (
 from technical_fetcher import (
     _compute_all_indicators, compute_benchmark_rs, _safe, _extract_price_rows,
 )
+# The trend score lives in scoring.py (pure, no I/O) so app.py can compute it at
+# READ time without importing this module and its yfinance/fetch stack. Re-
+# exported here because the docs and column_catalog name it
+# etf_fetcher.compute_trend_score.
+from scoring import compute_trend_score
+
+__all__ = ["compute_trend_score", "fetch_and_store_etfs"]
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+# Shares scan_debug.log with the stock scan, under the same "scan" logger and
+# the same `[etf] ...` / `[scan] ...` prefix convention, so there is ONE file to
+# read when something went wrong overnight. app.py configures the handler when
+# running under Streamlit; the guard below covers `python etf_fetcher.py`.
+_LOG_PATH = Path(__file__).parent / "scan_debug.log"
+_logger = logging.getLogger("scan")
+if not _logger.handlers:
+    _h = logging.FileHandler(_LOG_PATH, encoding="utf-8")
+    _h.setFormatter(logging.Formatter("%(asctime)s %(message)s",
+                                      datefmt="%Y-%m-%d %H:%M:%S"))
+    _logger.addHandler(_h)
+    _logger.setLevel(logging.DEBUG)
+
+
+def _fmt_secs(secs: float) -> str:
+    secs = int(max(0, secs))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m{secs % 60:02d}s"
+    return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+
 
 BENCHMARK = "SPY"
 _BATCH_SIZE = 100
+# Heartbeat: log a progress line every N tickers. A batch of 100 spends most of
+# its time in the serial per-ticker profile fetches, so without this the file
+# shows nothing between batch lines and a stalled run looks identical to a slow
+# one.
+_LOG_EVERY = 25
+# Profile fetches hit Yahoo once or twice per ticker and get rate-limited well
+# before a 5,600-name universe is done. Same ladder as fundamental_fetcher.
+_RETRY_DELAYS = [5, 10, 20]
+_RATE_LIMIT_MARKERS = ("401", "429", "too many requests", "rate limit",
+                       "unauthorized")
 # ~4 years covers every indicator window (200-day MA, 252-day return, the
 # 756-trading-day "3Y" high/low slice) with margin.
 _HISTORY_DAYS = 4 * 365 + 15
 
 
-# ── Trend score ────────────────────────────────────────────────────────────────
-# Weighted composite of six sub-scores, each normalised to [0,1] with a
-# documented clip band; trend_score = 100 * sum(w_i * s_i), divided by the FULL
-# weight total (1.0). A sub-score whose inputs are entirely missing contributes
-# 0 (it is NOT renormalised away) -- so incomplete data drags the score down
-# rather than getting a free pass. Only a row with no computable sub-score at
-# all (i.e. no technicals -- a fetch failure) returns None / unranked.
-_TREND_WEIGHTS = {
-    "ma_alignment": 0.25,
-    "momentum":     0.25,
-    "rel_strength": 0.20,
-    "rsi_health":   0.10,
-    "drawdown":     0.10,
-    "volume":       0.10,
-}
-# Return clip bands (%) per horizon for the momentum sub-score.
-_RET_BANDS = {"ret_20d": 20.0, "ret_60d": 40.0, "ret_126d": 60.0, "ret_252d": 80.0}
-
-
-def _clip01(x: float) -> float:
-    return 0.0 if x < 0 else 1.0 if x > 1 else x
-
-
-def compute_trend_score(t: dict) -> float | None:
-    """Return a 0–100 composite trend score for a tech row dict.
-
-    Missing components count as 0 against the full weight total, so incomplete
-    data lowers the score. Returns None only when NO sub-score is computable
-    (no technicals at all)."""
-    subs: dict[str, float] = {}
-
-    # 1. MA alignment — fraction of trend conditions satisfied.
-    ma_flags = []
-    for col, positive in (
-        ("pct_from_sma20", True), ("pct_from_sma50", True),
-        ("pct_from_sma100", True), ("pct_from_sma200", True),
-    ):
-        v = t.get(col)
-        if v is not None:
-            ma_flags.append(1.0 if v > 0 else 0.0)
-    for col in ("ma20_gt_ma50", "ma50_gt_ma150", "ma150_gt_ma200"):
-        v = t.get(col)
-        if v is not None:
-            ma_flags.append(1.0 if v else 0.0)
-    if ma_flags:
-        subs["ma_alignment"] = sum(ma_flags) / len(ma_flags)
-
-    # 2. Momentum — mean of clipped horizon returns, rescaled [-1,1] -> [0,1].
-    mom = []
-    for col, band in _RET_BANDS.items():
-        v = t.get(col)
-        if v is not None and band:
-            mom.append(max(-1.0, min(1.0, v / band)))
-    if mom:
-        subs["momentum"] = _clip01((sum(mom) / len(mom) + 1.0) / 2.0)
-
-    # 3. Relative strength vs SPY — out-performance capped at +30%.
-    rs = []
-    for col in ("rs_spy_60d", "rs_spy_126d"):
-        v = t.get(col)
-        if v is not None:
-            rs.append(_clip01((v - 1.0) / 0.30))
-    if rs:
-        subs["rel_strength"] = sum(rs) / len(rs)
-
-    # 4. RSI health — triangular, peak at 60, ->0 at <=40 or >=85.
-    rsi = t.get("rsi14")
-    if rsi is not None:
-        if rsi <= 40 or rsi >= 85:
-            subs["rsi_health"] = 0.0
-        elif rsi <= 60:
-            subs["rsi_health"] = (rsi - 40) / 20.0
-        else:
-            subs["rsi_health"] = _clip01(1.0 - (rsi - 60) / 25.0)
-
-    # 5. Drawdown — shallower current drawdown is better (cap at -25%).
-    dd = t.get("current_drawdown")
-    if dd is None:                      # fall back to 63d max drawdown
-        dd = t.get("max_drawdown_63d")
-    if dd is not None:
-        subs["drawdown"] = 1.0 - _clip01(abs(dd) / 25.0)
-
-    # 6. Volume trend — accumulation via up/down-vol ratio + relative volume.
-    vol_parts = []
-    udr = t.get("up_down_vol_ratio_20d")
-    if udr is not None:
-        vol_parts.append(_clip01(udr / 2.0))
-    rv = t.get("rel_vol_20d")
-    if rv is not None:
-        vol_parts.append(_clip01(rv / 2.0))
-    if vol_parts:
-        subs["volume"] = sum(vol_parts) / len(vol_parts)
-
-    if not subs:
-        return None
-    # Divide by the FULL weight total: any missing sub-score contributes 0, so
-    # incomplete data drags the score down rather than being renormalised away.
-    total_w = sum(_TREND_WEIGHTS.values())
-    score = sum(_TREND_WEIGHTS[k] * v for k, v in subs.items()) / total_w
-    return _safe(score * 100.0, 1)
-
-
 # ── Profile extraction ──────────────────────────────────────────────────────────
 
-def _extract_profile(ticker: str) -> dict:
+class _EmptyInfo(ValueError):
+    """Yahoo answered with no fund data at all."""
+
+
+class _Stopped(Exception):
+    """Stop was requested mid-profile. Its own class, not a RuntimeError with a
+    magic message: Yahoo errors also surface as RuntimeError, and matching on
+    the text would re-raise them into the ticker-level handler, counting a
+    ticker whose technicals ARE stored as a failed fetch."""
+
+
+def _sleep(secs: float, stop_event: "threading.Event | None") -> None:
+    """Sleep, but return immediately once `stop_event` is set so Stop stays
+    responsive through a 20s backoff."""
+    if stop_event is not None:
+        stop_event.wait(secs)
+    else:
+        time.sleep(secs)
+
+
+def _is_transient(exc: Exception) -> bool:
+    """Worth waiting out, vs. an answer that will not change (404 on a delisted
+    name). An EMPTY .info counts as transient: we only reach the profile fetch
+    after this ticker's OHLCV download succeeded, so it is live and trading --
+    an empty payload is Yahoo throttling, not a delisting."""
+    if isinstance(exc, _EmptyInfo):
+        return True
+    msg = str(exc).lower()
+    return any(m in msg for m in _RATE_LIMIT_MARKERS)
+
+
+def _fetch_profile_payload(ticker: str, stop_event: "threading.Event | None"):
+    """Return (info, funds_data) for `ticker`, retrying on rate-limit responses.
+
+    Raises on exhaustion so the caller can COUNT the failure. Previously a 401
+    here was swallowed per-ticker: the row still counted as ok and Category /
+    Expense / Yield / AUM came back silently blank, so a run that lost its
+    profiles for 3,000 names reported "ok"."""
+    last: Exception | None = None
+    for delay in _RETRY_DELAYS + [None]:   # trailing None = last try
+        if stop_event is not None and stop_event.is_set():
+            raise _Stopped()
+        try:
+            with YF_DL_LOCK:
+                tk = yf.Ticker(ticker, session=YF_SESSION)
+                info = tk.info or {}
+                try:
+                    fd = tk.funds_data
+                except Exception:
+                    fd = None        # .funds_data is optional: bond/CEF funds
+                                     # legitimately have no holdings module
+            if not info:
+                raise _EmptyInfo("empty .info")
+            return info, fd
+        except Exception as e:
+            last = e
+            # Only a rate-limit is worth waiting out; a 404 on a delisted
+            # ticker will say the same thing 20s later.
+            if delay is None or not _is_transient(e):
+                break
+            _sleep(delay, stop_event)
+    raise last if last is not None else ValueError("profile fetch failed")
+
+
+def _extract_profile(ticker: str,
+                     stop_event: "threading.Event | None" = None) -> dict:
     """Fetch ETF fund fundamentals via yfinance (.info + .funds_data), which
     wrap the quoteSummary fundProfile/topHoldings/defaultKeyStatistics modules.
-    Returns a flat dict of etf_profile columns (missing fields -> None)."""
-    with YF_DL_LOCK:
-        tk = yf.Ticker(ticker, session=YF_SESSION)
-        info = tk.info or {}
-        try:
-            fd = tk.funds_data
-        except Exception:
-            fd = None
+    Returns a flat dict of etf_profile columns (missing fields -> None).
+    Raises if Yahoo never answers (see _fetch_profile_payload)."""
+    info, fd = _fetch_profile_payload(ticker, stop_event)
 
     def g(*keys):
         for k in keys:
@@ -268,24 +270,61 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                          progress=None) -> dict:
     """Fetch, compute and store the screener dataset for `tickers`.
 
-    `progress`, if given, is called as ``progress(done, total)`` after each
-    ticker is processed so callers can render a progress bar.
+    `progress`, if given, is called as ``progress(done, total, info)`` after
+    each ticker, where `info` carries the running counters plus the ticker just
+    finished: {ok, failed, profile_failed, ticker, elapsed, eta}. Callers render
+    a progress bar from it; exceptions raised by the callback are swallowed.
 
-    Returns a summary dict {ok, failed, errors}. Safe to run in a background
-    thread; closes its thread-local curl handle on exit (see yf_session)."""
+    Every `log` line also goes to scan_debug.log, so a run started from the UI
+    leaves a readable trail after a browser reconnect, a Streamlit restart or a
+    crash -- the in-memory log list does not survive any of those.
+
+    Returns a summary dict {ok, failed, errors, profile_failed,
+    profile_errors}. `ok`/`failed` count the technicals (the screenable data);
+    `profile_failed` counts tickers whose technicals stored fine but whose fund
+    profile (Category/Expense/Yield/AUM) could not be fetched, so a rate-limited
+    run no longer reports a clean success. Safe to run in a background thread;
+    closes its thread-local curl handle on exit (see yf_session)."""
     tickers = [t.strip().upper() for t in tickers if t and t.strip()]
-    results = {"ok": 0, "failed": 0, "errors": {}}
+    results = {"ok": 0, "failed": 0, "errors": {},
+               "profile_failed": 0, "profile_errors": {}}
+
+    def _emit(msg: str) -> None:
+        """Send one line to the caller's log AND to scan_debug.log."""
+        try:
+            log(msg)
+        except Exception:
+            pass          # a broken UI callback must not kill the fetch
+        try:
+            _logger.info(str(msg))
+        except Exception:
+            pass
+
     if not tickers:
+        _emit("  [etf] nothing to fetch (empty ticker list).")
         return results
     total = len(tickers)
     done = 0
+    t0 = time.monotonic()
 
-    def _tick() -> None:
+    def _tick(ticker: str = "") -> None:
         nonlocal done
         done += 1
+        elapsed = time.monotonic() - t0
+        eta = (elapsed / done) * (total - done) if done else 0.0
+        if done % _LOG_EVERY == 0 or done == total:
+            _logger.info(
+                f"  [etf] progress {done}/{total} · {results['ok']} ok · "
+                f"{results['failed']} failed · "
+                f"{results['profile_failed']} no-profile · "
+                f"{_fmt_secs(elapsed)} elapsed · ~{_fmt_secs(eta)} left")
         if progress is not None:
             try:
-                progress(done, total)
+                progress(done, total, {
+                    "ok": results["ok"], "failed": results["failed"],
+                    "profile_failed": results["profile_failed"],
+                    "ticker": ticker, "elapsed": elapsed, "eta": eta,
+                })
             except Exception:
                 pass  # progress reporting must never break the fetch
 
@@ -298,33 +337,52 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
     end = (today_et + timedelta(days=1)).isoformat()
 
     try:
+        _emit(f"  [etf] RUN START {total} tickers · history {start} → {end} · "
+              f"session {'final' if is_final_session else 'intraday'} · "
+              f"expect bars to {expected_date}")
+
         # Benchmark (SPY) once per run — reused for every ETF's RS/beta/corr.
         spy_close = None
         try:
+            _emit(f"  [etf] downloading {BENCHMARK} benchmark…")
             spy_raw = _download_batch([BENCHMARK], start, end, log)
             if spy_raw is not None and not spy_raw.empty:
                 if isinstance(spy_raw.columns, pd.MultiIndex):
                     spy_raw = spy_raw[BENCHMARK]
                 spy_close = _adj_close(spy_raw.dropna(subset=["Close"]))
+                _emit(f"  [etf] {BENCHMARK} ok ({len(spy_close)} bars).")
         except Exception as e:
-            log(f"  [etf] SPY benchmark download failed: {e}")
+            # Not fatal: every RS/beta/corr column comes back NULL, which the
+            # trend score counts as 0 for the rel_strength sub-score.
+            _emit(f"  [etf] SPY benchmark download failed: {e}")
+            _logger.info(f"  [etf] SPY traceback: {traceback.format_exc()}")
+        if spy_close is None:
+            _emit("  [etf] WARNING no SPY benchmark — RS/beta/corr will be NULL "
+                  "and trend scores will be depressed.")
 
+        n_batches = (len(tickers) + _BATCH_SIZE - 1) // _BATCH_SIZE
         for i in range(0, len(tickers), _BATCH_SIZE):
             if stop_event is not None and stop_event.is_set():
-                log("  [etf] stop requested — halting.")
+                _emit("  [etf] stop requested — halting.")
                 break
             batch = tickers[i: i + _BATCH_SIZE]
             batch_no = i // _BATCH_SIZE + 1
-            log(f"  [etf] batch {batch_no}: downloading {len(batch)} tickers…")
+            _emit(f"  [etf] batch {batch_no}/{n_batches}: downloading "
+                  f"{len(batch)} tickers ({batch[0]}…{batch[-1]})")
+            _b0 = time.monotonic()
             try:
                 raw = _download_batch(batch, start, end, log)
             except Exception as e:
-                log(f"  [etf] batch {batch_no} download error: {e}")
+                _emit(f"  [etf] batch {batch_no} download error: {e}")
+                _logger.info(f"  [etf] batch {batch_no} traceback: "
+                             f"{traceback.format_exc()}")
                 for t in batch:
                     results["failed"] += 1
                     results["errors"][t] = f"download failed: {e}"
-                    _tick()
+                    _tick(t)
                 continue
+            _emit(f"  [etf] batch {batch_no} downloaded in "
+                  f"{_fmt_secs(time.monotonic() - _b0)} — computing + storing…")
 
             is_multi = isinstance(raw.columns, pd.MultiIndex)
             for ticker in batch:
@@ -360,25 +418,49 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                     try:
                         storage.save_price_history(ticker, _extract_price_rows(df))
                     except Exception as e:
-                        log(f"  [etf] {ticker}: price_history save failed: {e}")
+                        _emit(f"  [etf] {ticker}: price_history save failed: {e}")
 
-                    # Fund profile (per-ticker; rate-limited like stock fundamentals).
+                    # Fund profile (per-ticker, retried on rate-limit). A
+                    # failure here is NOT fatal -- the technicals and the trend
+                    # score are already stored -- but it is counted and
+                    # reported, because it blanks the whole Fund column group.
                     try:
-                        prof = _extract_profile(ticker)
+                        if stop_event is not None and stop_event.is_set():
+                            raise _Stopped()        # not a failure
+                        prof = _extract_profile(ticker, stop_event)
                         storage.save_etf_profile(ticker, today_str, prof)
+                    except _Stopped:
+                        _emit(f"  [etf] {ticker}: profile skipped (stopped).")
                     except Exception as e:
-                        log(f"  [etf] {ticker}: profile fetch failed: {e}")
+                        results["profile_failed"] += 1
+                        results["profile_errors"][ticker] = str(e)
+                        _emit(f"  [etf] {ticker}: profile fetch failed: {e}")
 
                     results["ok"] += 1
                 except Exception as e:
                     results["failed"] += 1
                     results["errors"][ticker] = str(e)
-                    log(f"  [etf] {ticker}: {e}")
+                    _emit(f"  [etf] {ticker}: {e}")
+                    # "no bulk data"/"no price data" are the ordinary delisting
+                    # cases and need no traceback; anything else is a real bug
+                    # and the stack goes to the file only, to keep the UI log
+                    # readable.
+                    if not isinstance(e, ValueError):
+                        _logger.info(f"  [etf] {ticker} traceback: "
+                                     f"{traceback.format_exc()}")
                 finally:
-                    _tick()
+                    _tick(ticker)
 
-        log(f"  [etf] done: {results['ok']} ok, {results['failed']} failed.")
+        _emit(f"  [etf] RUN DONE {results['ok']} ok, {results['failed']} failed"
+              + (f", {results['profile_failed']} without a fund profile"
+                 if results["profile_failed"] else "")
+              + f" · {_fmt_secs(time.monotonic() - t0)} total")
         return results
+    except Exception:
+        # The caller logs the exception too, but only after the thread unwinds;
+        # this lands it in the file at the point of failure, with the counters.
+        _emit(f"  [etf] RUN FAILED after {done}/{total}: {traceback.format_exc()}")
+        raise
     finally:
         close_thread_curl()
 
@@ -387,4 +469,15 @@ if __name__ == "__main__":
     import sys
     _tickers = sys.argv[1].split(",") if len(sys.argv) > 1 else ["QQQ", "SOXL", "VOO", "ARKK"]
     storage.init_db()
-    print(fetch_and_store_etfs(_tickers))
+
+    def _cli_progress(done: int, total: int, info: dict | None = None) -> None:
+        info = info or {}
+        sys.stderr.write(
+            f"\r  [etf] {done}/{total} · {info.get('ok', 0)} ok · "
+            f"{info.get('failed', 0)} failed · {info.get('ticker', ''):<8} "
+            f"· ~{_fmt_secs(info.get('eta', 0))} left   ")
+        sys.stderr.flush()
+
+    _res = fetch_and_store_etfs(_tickers, progress=_cli_progress)
+    sys.stderr.write("\n")
+    print(_res)

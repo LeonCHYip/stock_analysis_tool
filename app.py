@@ -161,7 +161,8 @@ from peers_fetcher import get_peer_valuations, clear_peer_cache
 import vpn_switcher
 from yf_session import get_fund_pool, close_thread_curl
 from indicators    import evaluate_all
-from scoring       import compute_score, compute_tech_score, compute_fund_score
+from scoring       import (compute_score, compute_tech_score, compute_fund_score,
+                           compute_trend_score)
 import storage
 import fx_rates
 import fx_display
@@ -1714,6 +1715,17 @@ def _build_etf_record(ticker: str, tech: dict, prof: dict,
             except (TypeError, ValueError): rec[disp] = v
         else:  # text (also normalises date objects like as_of_date to str)
             rec[disp] = str(v)
+
+    # Trend Score is recomputed from the stored tech row on every read rather
+    # than taken from tech_indicators.trend_score, which is only a cache written
+    # at fetch time. Tuning a weight or band in scoring.py would otherwise need
+    # a full refetch of the ~5,700-name universe to show up; this way it lands
+    # on the next rerun. Falls back to the cached column if the row is too thin
+    # to score at all (compute_trend_score -> None).
+    if tech:
+        _ts = compute_trend_score(tech)
+        if _ts is not None:
+            rec["Trend Score"] = _ts
     return rec
 
 
@@ -5770,8 +5782,11 @@ def _add_scan_tab() -> None:
 # ETF Screen tab
 # ══════════════════════════════════════════════════════════════════════════════
 
-# Per-tab background-fetch state: {tab_id: {"thread","stop","log":[list],"result"}}
-_ETF_FETCH_STATE: dict[str, dict] = {}
+# Per-tab background-fetch state. Lives in scan_state (NOT here): app.py's
+# module globals reset on every rerun, and _start_etf_fetch calls st.rerun()
+# right after starting the thread, so a dict here was always empty by the time
+# anything read it. See scan_state.ETF_FETCH.
+_ETF_FETCH_STATE = _scan_state.ETF_FETCH
 
 
 def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
@@ -5780,13 +5795,21 @@ def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
     log_lines: list[str] = []
 
     def _log(msg: str) -> None:
+        # Unbounded would mean ~6k lines for a full-universe run with errors;
+        # the file log (scan_debug.log) keeps everything, this is just the pane.
         log_lines.append(str(msg))
+        if len(log_lines) > 500:
+            del log_lines[:-500]
 
-    def _progress(done: int, total: int) -> None:
+    def _progress(done: int, total: int, info: dict | None = None) -> None:
         _st = _ETF_FETCH_STATE.get(tab_id)
-        if _st is not None:
-            _st["done"] = done
-            _st["total"] = total
+        if _st is None:
+            return
+        _st["done"] = done
+        _st["total"] = total
+        if info:
+            _st.update(info)          # ok / failed / profile_failed / ticker /
+                                      # elapsed / eta -- see fetch_and_store_etfs
 
     def _run() -> None:
         try:
@@ -5796,41 +5819,135 @@ def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
         except Exception as e:                       # never let the thread die silently
             _ETF_FETCH_STATE[tab_id]["result"] = {"error": str(e)}
             _log(f"ERROR: {e}")
+            _log(traceback.format_exc())
+            _slog(f"[etf] fetch thread died: {traceback.format_exc()}")
 
     th = threading.Thread(target=_run, name=f"etf-fetch-{tab_id}", daemon=True)
     _ETF_FETCH_STATE[tab_id] = {"thread": th, "stop": stop, "log": log_lines,
                                 "result": None, "n": len(tickers),
-                                "done": 0, "total": len(tickers)}
+                                "done": 0, "total": len(tickers),
+                                "ok": 0, "failed": 0, "profile_failed": 0,
+                                "ticker": "", "elapsed": 0.0, "eta": 0.0,
+                                "started": time.time()}
+    _slog(f"[etf] FETCH START {len(tickers)} tickers (tab {tab_id})")
     th.start()
+
+
+def _etf_render_error_groups(errors: dict[str, str], limit: int = 8) -> None:
+    """Show failures grouped by message, not one line per ticker.
+
+    A rate-limited run produces the SAME message for hundreds of tickers; the
+    per-ticker listing was 50 identical lines of "429 Too Many Requests", which
+    buries the one message that is actually different and tells you nothing
+    about how widespread each cause is."""
+    groups: dict[str, list[str]] = {}
+    for tkr, msg in errors.items():
+        groups.setdefault(str(msg)[:200], []).append(tkr)
+    for msg, tks in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:limit]:
+        shown = ", ".join(tks[:12]) + (f" … +{len(tks) - 12}" if len(tks) > 12 else "")
+        st.caption(f"**{len(tks)}×** {msg}  \n  ↳ {shown}")
+    if len(groups) > limit:
+        st.caption(f"… and {len(groups) - limit} other error type(s) — "
+                   f"see `{_LOG_PATH.name}`.")
+
+
+def _etf_fmt_secs(secs: float) -> str:
+    secs = int(max(0, secs or 0))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m{secs % 60:02d}s"
+    return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
 
 
 @st.fragment(run_every=2)
 def _render_etf_fetch_progress(tab_id: str) -> None:
-    """Live progress bar for a running/finished ETF fetch (auto-refresh 2 s)."""
+    """Live progress for a running/finished ETF fetch (auto-refresh 2 s).
+
+    Rendered OUTSIDE the "Fetch / refresh" expander on purpose. It used to live
+    inside it, which meant you saw nothing at all after clicking Fetch: the
+    button calls st.rerun(), the rerun re-renders the expander with its
+    hard-coded expanded=False, and the whole panel -- bar, counters and log --
+    was collapsed out of sight while the thread ran.
+    """
     state = _ETF_FETCH_STATE.get(tab_id)
     if not state:
         return
     running = state["thread"].is_alive()
+    # run_every reruns only THIS fragment, so when the thread finishes the rest
+    # of the page keeps the state it had while the fetch was in flight: the
+    # table still shows pre-fetch records and the Fetch button stays disabled.
+    # Promote the completion to one full-app rerun, guarded by a flag so it
+    # happens exactly once and cannot loop.
+    if not running and not state.get("_finish_announced"):
+        state["_finish_announced"] = True
+        st.rerun(scope="app")
     total = state.get("total") or state.get("n") or 0
     done  = state.get("done", 0)
-    if running:
-        frac = (done / total) if total else 0.0
-        last = state["log"][-1] if state.get("log") else ""
-        st.progress(frac, text=f"Fetching ETFs… {done}/{total}"
-                               + (f" · {last}" if last else ""))
-    else:
-        r = state.get("result")
-        if r is None:
-            return
-        if r.get("error"):
+    ok    = state.get("ok", 0)
+    failed = state.get("failed", 0)
+    pf    = state.get("profile_failed", 0)
+    r     = state.get("result")
+
+    with st.container(border=True):
+        if running:
+            frac = (done / total) if total else 0.0
+            # Wall clock, not the worker's counter: until the first ticker
+            # finishes, `elapsed` is still 0 and a slow first batch would look
+            # like a dead thread -- the exact doubt this panel exists to settle.
+            wall = time.time() - state.get("started", time.time())
+            eta = state.get("eta") or 0.0
+            head = f"⏳ Fetching ETFs… **{done:,}/{total:,}**"
+            if total:
+                head += f" ({frac * 100:.1f}%)"
+            head += f" · {_etf_fmt_secs(wall)} elapsed"
+            if done and eta:
+                head += f" · ~{_etf_fmt_secs(eta)} left"
+            st.progress(frac, text=head)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Stored", f"{ok:,}")
+            m2.metric("Failed", f"{failed:,}")
+            m3.metric("No profile", f"{pf:,}")
+            m4.metric("Current", state.get("ticker") or "—")
+            if done == 0:
+                st.caption("Downloading the SPY benchmark and the first batch of "
+                           "100 — the bar stays at 0 until the first batch lands.")
+        elif r is None:
+            # Thread gone but no result recorded: it died before the try block
+            # (or was killed with the process). Say so instead of showing nothing.
+            st.warning("Fetch thread is no longer running and recorded no result. "
+                       "Check the log below / scan_debug.log.")
+        elif r.get("error"):
             st.error(f"Fetch failed: {r['error']}")
         else:
-            st.progress(1.0, text=f"Done: {r.get('ok', 0)} ok, "
-                                  f"{r.get('failed', 0)} failed.")
+            _pf = r.get("profile_failed", 0)
+            st.success(f"Done: {r.get('ok', 0):,} stored, {r.get('failed', 0):,} failed"
+                       + (f", {_pf:,} without a fund profile" if _pf else "")
+                       + f" · {_etf_fmt_secs(time.time() - state.get('started', time.time()))} total")
             if r.get("errors"):
-                with st.expander(f"{len(r['errors'])} errors"):
-                    for t, e in list(r["errors"].items())[:50]:
-                        st.caption(f"{t}: {e}")
+                with st.expander(f"{len(r['errors'])} failed"):
+                    _etf_render_error_groups(r["errors"])
+            if _pf:
+                # Technicals stored, fund columns blank -- usually Yahoo
+                # rate-limiting the per-ticker .info calls. Re-fetching just
+                # these tickers fills them in.
+                with st.expander(f"{_pf} tickers missing fund profile "
+                                 "(Category/Expense/Yield/AUM blank)"):
+                    st.caption("Paste into the Tickers box above and re-fetch "
+                               "just these:")
+                    st.code(", ".join(r.get("profile_errors", {}).keys()))
+                    _etf_render_error_groups(r.get("profile_errors", {}))
+
+        # ── Log ───────────────────────────────────────────────────────────────
+        _log = state.get("log") or []
+        if _log:
+            st.caption(f"Latest: `{_log[-1].strip()}`")
+            with st.expander(f"📜 Fetch log ({len(_log)} lines)", expanded=running):
+                # newest first so a long run doesn't need scrolling
+                st.code("\n".join(reversed(_log[-200:])), language="text")
+        st.caption("Full history (survives a restart): "
+                   f"`{_LOG_PATH.name}` — "
+                   f"`grep -F '[etf]' {_LOG_PATH.name} | tail -40`")
 
 
 def render_etf_tab(tab_id: str) -> None:
@@ -5843,14 +5960,16 @@ def render_etf_tab(tab_id: str) -> None:
 
     # ── Fetch controls ────────────────────────────────────────────────────────
     _etf_universe = load_etf_list()
-    with st.expander("⏬ Fetch / refresh ETF data", expanded=False):
+    state = _ETF_FETCH_STATE.get(tab_id)
+    running = bool(state and state["thread"].is_alive())
+    # Stays open while a fetch runs so the controls (Stop) remain reachable;
+    # the progress panel itself is rendered below, never inside the expander.
+    with st.expander("⏬ Fetch / refresh ETF data", expanded=running):
         _tk_raw = st.text_input(
             "Tickers (comma/space separated) — leave blank to fetch the whole "
             f"etfs.txt universe ({len(_etf_universe)} ETFs)",
             key=f"etf_fetch_tickers_{tab_id}", placeholder="QQQ, SOXL, VOO, ARKK",
         )
-        state = _ETF_FETCH_STATE.get(tab_id)
-        running = bool(state and state["thread"].is_alive())
         fc1, fc2, fc3 = st.columns([1, 1, 3])
         with fc1:
             if st.button("Fetch", key=f"etf_fetch_btn_{tab_id}", disabled=running,
@@ -5870,8 +5989,14 @@ def render_etf_tab(tab_id: str) -> None:
         with fc3:
             if running and st.button("↻ Refresh status", key=f"etf_refresh_{tab_id}"):
                 st.rerun()
-        if state:
-            _render_etf_fetch_progress(tab_id)
+        if running:
+            st.caption(f"A fetch of {state.get('total') or state.get('n', 0):,} "
+                       "tickers is running — progress is below.")
+
+    # Progress panel: outside the expander, and BEFORE the "no data yet" return
+    # below, so the first-ever fetch (which has nothing to screen) still shows it.
+    if state:
+        _render_etf_fetch_progress(tab_id)
 
     # ── Load stored ETF data ──────────────────────────────────────────────────
     etf_tickers = storage.get_etf_tickers()
