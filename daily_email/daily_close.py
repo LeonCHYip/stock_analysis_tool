@@ -1680,24 +1680,24 @@ def _sector_rows(ctx: dict) -> list[dict]:
 def _sector_table(ctx: dict) -> str:
     """One row per sector ETF: move, 5d/3m/1y, and price vs its MAs.
 
-    MA20 is shown as a distance so "just above" and "well above" read
-    differently; MA50/MA200 as marks; Up = price > MA50 > MA200.
+    MA50 is shown as a distance so "just above" and "well above" read
+    differently; MA20/MA200 as marks; Up = price > MA50 > MA200.
     """
     cols = [("ETF", ""), ("Chg", "r"), ("Px 5d/3m/1y", "r"), ("Vol 5d/3m/1y", "r"),
-            ("vs MA20", "r"), ("MA50/200", "r"), ("Up", "r")]
+            ("vs MA50", "r"), ("MA20/200", "r"), ("Up", "r")]
     head = "".join(f'<th class="th {al}">{h}</th>' for h, al in cols)
     body = []
     for r in _sector_rows(ctx):
         q = r["quote"]
-        d20 = _ma_dist(r, 20)
+        d50 = _ma_dist(r, 50)
         body.append(
             f'<tr><td class="tc"><span class="tk">{_esc(r["ticker"])}</span>'
             f'<div class="sg">{_esc(r["desc"])}</div></td>'
             f'<td class="tc r">{_pct_html(q["pct_change"]) if q else _pct_html(None)}</td>'
             f'<td class="tc r">{_trio([r.get("px_5d"), r.get("px_3m"), r.get("px_1y")])}</td>'
             f'<td class="tc r">{_trio([r.get("vol_5d"), r.get("vol_3m"), r.get("vol_1y")])}</td>'
-            f'<td class="tc r">{_pct_html(d20)}</td>'
-            f'<td class="tc r">{_mark_html(_ma_flag(r.get("ma_close"), r.get("ma50")))} / '
+            f'<td class="tc r">{_pct_html(d50)}</td>'
+            f'<td class="tc r">{_mark_html(_ma_flag(r.get("ma_close"), r.get("ma20")))} / '
             f'{_mark_html(_ma_flag(r.get("ma_close"), r.get("ma200")))}</td>'
             f'<td class="tc r">{_mark_html(_uptrend(r))}</td></tr>')
     return ('<table cellpadding="0" cellspacing="0" border="0">'
@@ -1725,12 +1725,12 @@ def _sector_text(ctx: dict) -> list[str]:
         q = r["quote"]
         fmt = lambda vs: "/".join("--" if v is None else f"{v:+.0f}%" for v in vs)
         yn = lambda f: "-" if f is None else ("Y" if f else "N")
-        d20 = _ma_dist(r, 20)
+        d50 = _ma_dist(r, 50)
         L.append(f'{r["ticker"]:<5}{(f"{q["pct_change"]:+.2f}%" if q else "n/a"):>8}  '
                  f'px {fmt([r.get("px_5d"), r.get("px_3m"), r.get("px_1y")])}  '
                  f'vol {fmt([r.get("vol_5d"), r.get("vol_3m"), r.get("vol_1y")])}  '
-                 f'MA20 {"--" if d20 is None else f"{d20:+.1f}%"}  '
-                 f'>MA50 {yn(_ma_flag(r.get("ma_close"), r.get("ma50")))} '
+                 f'vs MA50 {"--" if d50 is None else f"{d50:+.1f}%"}  '
+                 f'>MA20 {yn(_ma_flag(r.get("ma_close"), r.get("ma20")))} '
                  f'>MA200 {yn(_ma_flag(r.get("ma_close"), r.get("ma200")))} '
                  f'up {yn(_uptrend(r))}   {r["desc"]}')
     return L
@@ -1803,7 +1803,7 @@ def render_html(ctx: dict) -> str:
     if summary:
         p.append(f'<div class="s2" style="color:{INK}">{summary}</div>')
     p.append(_sector_table(ctx))
-    p.append('<div class="fn">vs MA20 = close vs its 20-day average; '
+    p.append('<div class="fn">vs MA50 = close vs its 50-day average; '
              '&#10003; = close above that average. Up = close &gt; MA50 &gt; MA200. '
              'Simple averages of daily closes.</div>')
 
