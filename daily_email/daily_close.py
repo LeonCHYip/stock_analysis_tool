@@ -3,13 +3,15 @@
 daily_close.py -- Daily market close newsletter.
 
 Builds an HTML digest after the NYSE close and (optionally) emails it via Gmail
-SMTP.  Three sections:
+SMTP.  Four sections:
 
   1. Index board      -- SOXX, DRAM, XLK, XLV, QQQ, XLU, XLI, MAGS, SPY, XLF,
                          XLE, plus gold and crypto in their own block.
-  2. SOXL             -- RSI(14), daily move, and the top-5/bottom-5 movers
+  2. Sector ETFs      -- the 11 SPDR sector funds: daily move, 5d/3m/1y price
+                         and volume, and where price sits against MA20/50/200.
+  3. SOXL             -- RSI(14), daily move, and the top-5/bottom-5 movers
                          among its semiconductor constituents.
-  3. Large-cap movers -- top-10 winners and losers among $10B+ stocks
+  4. Large-cap movers -- top-10 winners and losers among $10B+ stocks
                          (ex-ETFs), with sector, industry, a one-line reason
                          and news headlines from the last 48 hours.
 
@@ -119,6 +121,23 @@ INDEX_EQUITIES = [
     ("XLF",  "Financials"),
     ("XLE",  "Energy"),
 ]
+# The 11 Select Sector SPDRs (one per GICS sector). Some also sit on the index
+# board above; this section is about their trend, not just today's move.
+SECTOR_ETFS = [
+    ("XLB",  "Materials"),
+    ("XLC",  "Communication Services"),
+    ("XLE",  "Energy"),
+    ("XLF",  "Financials"),
+    ("XLI",  "Industrials"),
+    ("XLK",  "Technology"),
+    ("XLP",  "Consumer Staples"),
+    ("XLRE", "Real Estate"),
+    ("XLU",  "Utilities"),
+    ("XLV",  "Health Care"),
+    ("XLY",  "Consumer Discretionary"),
+]
+# Moving averages reported for each sector ETF (simple, on daily closes).
+SECTOR_MAS = (20, 50, 200)
 INDEX_ALT = [
     ("GC=F",    "Gold (front future)"),
     ("SI=F",    "Silver (front future)"),
@@ -880,7 +899,8 @@ HZ_PRICE = (("px_5d", 6), ("px_3m", 64), ("px_1y", 253))
 HZ_VOL = (("vol_5d", 5), ("vol_3m", 63), ("vol_1y", 252))
 
 
-def fetch_multi_horizon(tickers: list[str]) -> dict[str, dict]:
+def fetch_multi_horizon(tickers: list[str], latest: dict[str, dict] | None = None,
+                        session: str | None = None) -> dict[str, dict]:
     """5d/3m/1y price and volume change for the handful of rendered movers.
 
     Straight from Yahoo rather than from price_history, for the same reason the
@@ -892,6 +912,12 @@ def fetch_multi_horizon(tickers: list[str]) -> dict[str, dict]:
     period="3y", not "2y": the 1-year volume comparison needs 504 bars (252
     current + 252 prior) and two calendar years returns only ~501 trading days,
     which silently nulled every vol_1y.
+
+    `latest` / `session`: when Yahoo's history has not published `session`'s
+    close yet (it lags the quote endpoint by hours, see fetch_quotes), the
+    quote close is appended -- the same fix fetch_soxl_rsi() uses -- so the
+    horizons and moving averages describe the session the email reports.
+    Also returns ma20/ma50/ma200 and the anchoring close as `ma_close`.
     """
     if not tickers:
         return {}
@@ -920,6 +946,16 @@ def fetch_multi_horizon(tickers: list[str]) -> dict[str, dict]:
 
         close = sub["Close"].dropna()
         vol = sub["Volume"].dropna() if "Volume" in sub.columns else None
+        q = (latest or {}).get(t) or {}
+        if (session and q.get("bar_date") == session and _safe(q.get("close"))
+                and len(close)):
+            last = close.index[-1].date().isoformat()
+            if last < session:
+                close = pd.concat([close, pd.Series([q["close"]],
+                                                    index=[pd.Timestamp(session)])])
+            elif last == session:
+                close = close.copy()
+                close.iloc[-1] = q["close"]
         rec: dict[str, float | None] = {}
 
         for key, back in HZ_PRICE:
@@ -937,6 +973,10 @@ def fetch_multi_horizon(tickers: list[str]) -> dict[str, dict]:
             cur = _safe(vol.iloc[-win:].mean())
             prior = _safe(vol.iloc[-win * 2:-win].mean())
             rec[key] = _safe((cur / prior - 1.0) * 100.0) if (cur and prior) else None
+
+        rec["ma_close"] = _safe(close.iloc[-1]) if len(close) else None
+        for n in SECTOR_MAS:
+            rec[f"ma{n}"] = _safe(close.iloc[-n:].mean()) if len(close) >= n else None
 
         out[t] = rec
 
@@ -1601,6 +1641,101 @@ def _metrics_table(groups: list[tuple[str, list[dict]]], *, show_cap: bool,
             f'<tr>{head}</tr>{"".join(body)}</table>')
 
 
+def _ma_flag(px: float | None, ma: float | None) -> bool | None:
+    """True above, False at/below, None when either side is missing."""
+    if px is None or ma is None:
+        return None
+    return px > ma
+
+
+def _uptrend(r: dict) -> bool | None:
+    """price > MA50 > MA200 -- the trend rule used in the journal app."""
+    px, m50, m200 = r.get("ma_close"), r.get("ma50"), r.get("ma200")
+    if None in (px, m50, m200):
+        return None
+    return px > m50 > m200
+
+
+def _mark_html(flag: bool | None) -> str:
+    if flag is None:
+        return f'<span style="color:{GREY}">&mdash;</span>'
+    return (f'<span style="color:{GREEN};font-weight:700">&#10003;</span>' if flag
+            else f'<span style="color:{RED};font-weight:700">&#10005;</span>')
+
+
+def _ma_dist(r: dict, n: int) -> float | None:
+    px, ma = r.get("ma_close"), r.get(f"ma{n}")
+    return _safe((px / ma - 1.0) * 100.0) if (px and ma) else None
+
+
+def _sector_rows(ctx: dict) -> list[dict]:
+    """Sector ETFs with quote + horizons, best daily move first."""
+    rows = []
+    for t, d, q in _sort_board(SECTOR_ETFS, ctx["quotes"]):
+        rows.append({"ticker": t, "desc": d, "quote": q,
+                     **(ctx.get("sector_hz") or {}).get(t, {})})
+    return rows
+
+
+def _sector_table(ctx: dict) -> str:
+    """One row per sector ETF: move, 5d/3m/1y, and price vs its MAs.
+
+    MA20 is shown as a distance so "just above" and "well above" read
+    differently; MA50/MA200 as marks; Up = price > MA50 > MA200.
+    """
+    cols = [("ETF", ""), ("Chg", "r"), ("Px 5d/3m/1y", "r"), ("Vol 5d/3m/1y", "r"),
+            ("vs MA20", "r"), ("MA50/200", "r"), ("Up", "r")]
+    head = "".join(f'<th class="th {al}">{h}</th>' for h, al in cols)
+    body = []
+    for r in _sector_rows(ctx):
+        q = r["quote"]
+        d20 = _ma_dist(r, 20)
+        body.append(
+            f'<tr><td class="tc"><span class="tk">{_esc(r["ticker"])}</span>'
+            f'<div class="sg">{_esc(r["desc"])}</div></td>'
+            f'<td class="tc r">{_pct_html(q["pct_change"]) if q else _pct_html(None)}</td>'
+            f'<td class="tc r">{_trio([r.get("px_5d"), r.get("px_3m"), r.get("px_1y")])}</td>'
+            f'<td class="tc r">{_trio([r.get("vol_5d"), r.get("vol_3m"), r.get("vol_1y")])}</td>'
+            f'<td class="tc r">{_pct_html(d20)}</td>'
+            f'<td class="tc r">{_mark_html(_ma_flag(r.get("ma_close"), r.get("ma50")))} / '
+            f'{_mark_html(_ma_flag(r.get("ma_close"), r.get("ma200")))}</td>'
+            f'<td class="tc r">{_mark_html(_uptrend(r))}</td></tr>')
+    return ('<table cellpadding="0" cellspacing="0" border="0">'
+            f'<tr>{head}</tr>{"".join(body)}</table>')
+
+
+def _sector_summary(ctx: dict) -> str:
+    """'7/11 above MA20 · 5/11 above MA50 · ...' -- breadth at a glance."""
+    rows = _sector_rows(ctx)
+    bits = []
+    for n in SECTOR_MAS:
+        flags = [_ma_flag(r.get("ma_close"), r.get(f"ma{n}")) for r in rows]
+        known = [f for f in flags if f is not None]
+        if known:
+            bits.append(f"{sum(known)}/{len(known)} above MA{n}")
+    ups = [u for u in (_uptrend(r) for r in rows) if u is not None]
+    if ups:
+        bits.append(f"{sum(ups)}/{len(ups)} in uptrend (price &gt; MA50 &gt; MA200)")
+    return " &middot; ".join(bits)
+
+
+def _sector_text(ctx: dict) -> list[str]:
+    L = []
+    for r in _sector_rows(ctx):
+        q = r["quote"]
+        fmt = lambda vs: "/".join("--" if v is None else f"{v:+.0f}%" for v in vs)
+        yn = lambda f: "-" if f is None else ("Y" if f else "N")
+        d20 = _ma_dist(r, 20)
+        L.append(f'{r["ticker"]:<5}{(f"{q["pct_change"]:+.2f}%" if q else "n/a"):>8}  '
+                 f'px {fmt([r.get("px_5d"), r.get("px_3m"), r.get("px_1y")])}  '
+                 f'vol {fmt([r.get("vol_5d"), r.get("vol_3m"), r.get("vol_1y")])}  '
+                 f'MA20 {"--" if d20 is None else f"{d20:+.1f}%"}  '
+                 f'>MA50 {yn(_ma_flag(r.get("ma_close"), r.get("ma50")))} '
+                 f'>MA200 {yn(_ma_flag(r.get("ma_close"), r.get("ma200")))} '
+                 f'up {yn(_uptrend(r))}   {r["desc"]}')
+    return L
+
+
 def _mover_rows(movers: list[dict], reasons: dict[str, list[str]],
                 max_articles: int = 6) -> str:
     out = []
@@ -1662,7 +1797,17 @@ def render_html(ctx: dict) -> str:
                  f'&middot; as of {_esc(ctx["alt_asof"])}</div>')
         p.append(_quote_table(_sort_board(INDEX_ALT, ctx["quotes"])))
 
-    # 2. SOXL
+    # 2. Sector ETFs
+    p.append(_h2("2. Sector ETFs", f"11 SPDR sectors · best day first · {eq_asof}"))
+    summary = _sector_summary(ctx)
+    if summary:
+        p.append(f'<div class="s2" style="color:{INK}">{summary}</div>')
+    p.append(_sector_table(ctx))
+    p.append('<div class="fn">vs MA20 = close vs its 20-day average; '
+             '&#10003; = close above that average. Up = close &gt; MA50 &gt; MA200. '
+             'Simple averages of daily closes.</div>')
+
+    # 3. SOXL
     rsi, rsi_date = ctx["soxl_rsi"], ctx["soxl_rsi_date"]
     if rsi is None:
         rsi_html = f'<span style="color:{GREY}">RSI(14) unavailable</span>'
@@ -1679,7 +1824,7 @@ def render_html(ctx: dict) -> str:
     soxl_line = (f'<span style="font-size:15px;font-weight:600">{_fmt_price(soxl["close"])}</span> '
                  f'{_pct_html(soxl["pct_change"])}' if soxl else
                  f'<span style="color:{GREY}">no data</span>')
-    p.append(_h2("2. SOXL", f"as of {_esc(rsi_date or eq_asof)}"))
+    p.append(_h2("3. SOXL", f"as of {_esc(rsi_date or eq_asof)}"))
     p.append(f'<div style="margin-bottom:6px">{soxl_line}</div><div>{rsi_html}</div>')
     # Numbers first, then the read, then the evidence.
     p.append(f'<div class="lbl" style="margin-top:16px">Constituent movers</div>')
@@ -1699,8 +1844,8 @@ def render_html(ctx: dict) -> str:
              f'SOXL is swap-based and holds no equities; SOXX is used as the '
              f'constituent proxy.</div>')
 
-    # 3. Movers -- overview table first, then the written-up blocks.
-    p.append(_h2(f"3. Large-Cap Movers — $10B+ cap",
+    # 4. Movers -- overview table first, then the written-up blocks.
+    p.append(_h2(f"4. Large-Cap Movers — $10B+ cap",
                  f'{ctx["universe_n"]} stocks screened · ETFs excluded · {eq_asof}'))
     p.append(_metrics_table([(f"Top {MOVERS_N} winners", ctx["winners"]),
                              (f"Top {MOVERS_N} losers", ctx["losers"])],
@@ -1956,8 +2101,14 @@ def render_text(ctx: dict) -> str:
             L.append(f'{t:<9}{_fmt_price(r["close"]) if r else "no data":>12}'
                      f'{(f"{r["pct_change"]:+.2f}%" if r else ""):>10}   {d}')
 
+    L += ["", "2. SECTOR ETFS", "-" * 46]
+    L += _sector_text(ctx)
+    summary = _sector_summary(ctx).replace("&middot;", "|").replace("&gt;", ">")
+    if summary:
+        L.append(summary)
+
     soxl = ctx["quotes"].get("SOXL")
-    L += ["", "2. SOXL", "-" * 46]
+    L += ["", "3. SOXL", "-" * 46]
     L.append(f'close {_fmt_price(soxl["close"])}  {soxl["pct_change"]:+.2f}%' if soxl else "no data")
     L.append(f'RSI(14) {ctx["soxl_rsi"]:.1f}' if ctx["soxl_rsi"] is not None else "RSI(14) unavailable")
     for line in _narrative_text(ctx):
@@ -1987,7 +2138,7 @@ def render_text(ctx: dict) -> str:
         else:
             L.append("  no data")
 
-    for title, movers in ((f"3. TOP {MOVERS_N} WINNERS ($10B+)", ctx["winners"]),
+    for title, movers in ((f"4. TOP {MOVERS_N} WINNERS ($10B+)", ctx["winners"]),
                           (f"TOP {MOVERS_N} LOSERS ($10B+)", ctx["losers"])):
         L += ["", title, "-" * 46]
         _mover_block(movers)
@@ -2009,7 +2160,8 @@ def probe_session(target: str | None) -> tuple[dict, str, str]:
     Cheap (one or two HTTP calls), so the staleness and duplicate guards can
     bail out before the large-cap sweep.
     """
-    board = [t for t, _ in INDEX_EQUITIES] + [t for t, _ in INDEX_ALT] + ["SOXL"]
+    board = list(dict.fromkeys([t for t, _ in INDEX_EQUITIES] + [t for t, _ in SECTOR_ETFS]
+                               + [t for t, _ in INDEX_ALT] + ["SOXL"]))
     log(f"probing {len(board)} index/board tickers")
     quotes = fetch_quotes(board, "board")
 
@@ -2163,9 +2315,12 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
 
     # 5d/3m/1y for everything that gets rendered, in one download.
     rendered = winners + losers + soxx_up + soxx_down + scan_rows
-    horizon_tickers = {m["ticker"] for m in rendered}
-    horizons = fetch_multi_horizon(sorted(horizon_tickers))
+    horizon_tickers = {m["ticker"] for m in rendered} | {t for t, _ in SECTOR_ETFS}
+    horizons = fetch_multi_horizon(sorted(horizon_tickers),
+                                   latest={**cap_quotes, **soxx_quotes, **quotes},
+                                   session=equity_asof)
     attach_horizons(rendered, horizons)
+    sector_hz = {t: horizons.get(t, {}) for t, _ in SECTOR_ETFS}
 
     # ── News + AI ────────────────────────────────────────────────────────────
     # ONE subprocess for the union of the large-cap movers and every SOXX
@@ -2243,6 +2398,7 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
         "headline_date": headline_date,
         "generated_at": datetime.now(CST).strftime("%Y-%m-%d %H:%M CST"),
         "soxl_rsi": soxl_rsi, "soxl_rsi_date": soxl_rsi_date,
+        "sector_hz": sector_hz,
         "soxx_up": soxx_up, "soxx_down": soxx_down, "narrative": narrative,
         "holdings_n": len(holdings), "holdings_asof": holdings_asof(),
         "winners": winners, "losers": losers, "reasons": reasons,
