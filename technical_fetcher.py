@@ -120,9 +120,13 @@ def _extract_price_rows(df: pd.DataFrame, since: str | None = None) -> list[tupl
     return rows
 
 
+_UNSET = object()
+
+
 def _price_history_needs_full_reupload(last_stored_date: str | None,
                                         stored_close: float | None,
-                                        df: pd.DataFrame) -> bool:
+                                        df: pd.DataFrame,
+                                        stored_adj_close=_UNSET) -> bool:
     """True if `df`'s freshly downloaded raw Close at `last_stored_date`
     doesn't exactly match what's already stored there -- signals the
     ticker's historical OHLC may have been retroactively revised (a stock
@@ -140,9 +144,24 @@ def _price_history_needs_full_reupload(last_stored_date: str | None,
         if ts not in df.index:
             return True
         fresh_close = _safe(df.loc[ts, "Close"], 4)
+        fresh_adj = (_safe(df.loc[ts, "Adj Close"], 4)
+                     if "Adj Close" in df.columns else None)
     except Exception:
         return True
-    return fresh_close is None or fresh_close != stored_close
+    if fresh_close is None or fresh_close != stored_close:
+        return True
+    # Dividends: an ex-dividend date restates every earlier *adjusted* close
+    # while leaving raw Close untouched, so the raw-Close check above can't
+    # see it. Indicators use Adj Close for returns (see "RC" in
+    # _compute_all_indicators), so splicing stale stored adj_close onto a
+    # freshly adjusted tail would create a fake one-day return at the seam.
+    # Only checked when the caller passes the stored adj_close.
+    if stored_adj_close is not _UNSET and fresh_adj is not None:
+        if stored_adj_close is None:
+            return True
+        if not math.isclose(fresh_adj, stored_adj_close, rel_tol=1e-6, abs_tol=2e-4):
+            return True
+    return False
 
 
 def _assemble_price_df(older_rows: list[tuple], fresh_df: pd.DataFrame) -> pd.DataFrame:
@@ -1186,9 +1205,9 @@ def fetch_and_store_bulk(tickers: list[str],
 
             if check_candidates:
                 is_check_multi = isinstance(check_raw.columns, pd.MultiIndex)
-                _stored_closes = storage.get_price_history_close_at(
-                    [(t, _max_dates[t]) for t in check_candidates]
-                )
+                _check_pairs = [(t, _max_dates[t]) for t in check_candidates]
+                _stored_closes = storage.get_price_history_close_at(_check_pairs)
+                _stored_adjs = storage.get_price_history_adj_close_at(_check_pairs)
                 for ticker in check_candidates:
                     try:
                         if is_check_multi:
@@ -1205,7 +1224,8 @@ def fetch_and_store_bulk(tickers: list[str],
 
                         _last_stored = _max_dates[ticker]
                         if _price_history_needs_full_reupload(
-                            _last_stored, _stored_closes.get((ticker, _last_stored)), small_df
+                            _last_stored, _stored_closes.get((ticker, _last_stored)), small_df,
+                            _stored_adjs.get((ticker, _last_stored)),
                         ):
                             needs_full.append(ticker)
                             continue
@@ -1225,6 +1245,19 @@ def fetch_and_store_bulk(tickers: list[str],
             for ticker, small_df in fast_path_dfs.items():
                 try:
                     assembled = _assemble_price_df(_older.get(ticker, []), small_df)
+
+                    # Rows stored before adj_close was tracked fall back to raw
+                    # Close in _compute_all_indicators. For a dividend payer that
+                    # splices raw closes onto adjusted ones (a fake drop at the
+                    # seam), so re-download in full once to backfill adj_close.
+                    if "Adj Close" in small_df.columns:
+                        _fresh = small_df.dropna(subset=["Close", "Adj Close"])
+                        _pays_div = bool(len(_fresh)) and not np.allclose(
+                            _fresh["Adj Close"], _fresh["Close"], rtol=1e-6, atol=2e-4)
+                        _older_rows = _older.get(ticker, [])
+                        if _pays_div and any(r[5] is None for r in _older_rows):
+                            needs_full.append(ticker)
+                            continue
 
                     # Safety net against storing a partial row: a depth-confirmed
                     # ticker with a genuinely old history anchor should assemble
@@ -1491,6 +1524,7 @@ def _refetch_single_batch(tickers: list[str], log=print) -> None:
         is_multi = isinstance(raw.columns, pd.MultiIndex)
         _max_dates = storage.get_price_history_max_dates(batch)
         _stored_closes = storage.get_price_history_close_at(list(_max_dates.items()))
+        _stored_adjs = storage.get_price_history_adj_close_at(list(_max_dates.items()))
         _depth_updates: dict[str, str] = {}
         for ticker in batch:
             try:
@@ -1514,7 +1548,8 @@ def _refetch_single_batch(tickers: list[str], log=print) -> None:
                 _last_stored = _max_dates.get(ticker)
                 _since = None
                 if not _price_history_needs_full_reupload(
-                    _last_stored, _stored_closes.get((ticker, _last_stored)), df
+                    _last_stored, _stored_closes.get((ticker, _last_stored)), df,
+                    _stored_adjs.get((ticker, _last_stored)),
                 ):
                     _since = (pd.Timestamp(_last_stored) - pd.Timedelta(days=10)).date().isoformat()
                 storage.save_price_history(ticker, _extract_price_rows(df, since=_since))

@@ -2942,6 +2942,28 @@ def get_price_history_close_at(tickers_dates: list[tuple[str, str]]) -> dict[tup
     return {(r[0], r[1]): r[2] for r in rows}
 
 
+def get_price_history_adj_close_at(tickers_dates: list[tuple[str, str]]) -> dict[tuple[str, str], float | None]:
+    """Return {(ticker, date_str): adj_close} for the given (ticker, date)
+    pairs that exist in price_history (value may be None for rows stored
+    before adj_close was tracked). Companion to get_price_history_close_at:
+    raw Close catches splits, but a dividend only restates the *adjusted*
+    series, so the fast path also has to compare adj_close before trusting
+    the older stored rows. One batched query per caller batch."""
+    if not tickers_dates:
+        return {}
+    tickers = list({t for t, _ in tickers_dates})
+    dates   = list({d for _, d in tickers_dates})
+    placeholders_t = ", ".join(["?" for _ in tickers])
+    placeholders_d = ", ".join(["?" for _ in dates])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(date AS TEXT), adj_close FROM price_history "
+        f"WHERE ticker IN ({placeholders_t}) AND date IN ({placeholders_d})",
+        tickers + dates,
+    ).fetchall()
+    return {(r[0], r[1]): r[2] for r in rows}
+
+
 def get_price_history_before(tickers: list[str], before_date: str,
                               min_date: str | None = None) -> dict[str, list[tuple]]:
     """Return {ticker: [(date_str, open, high, low, close, adj_close, volume), ...]}
