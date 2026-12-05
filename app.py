@@ -12,10 +12,13 @@ import json
 import logging
 import os
 import resource
+import subprocess
+import sys
 import threading
 import concurrent.futures
 import time
-from datetime import datetime, date
+import traceback
+from datetime import datetime, date, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -82,17 +85,6 @@ def _slog(msg: str) -> None:
 _SCRIPT_EXEC_ID = f"{os.getpid()}-{time.time_ns()}"
 _slog(f"[startup] SCRIPT EXEC  exec_id={_SCRIPT_EXEC_ID}  {_res_str()}")
 
-# Heartbeat: one daemon thread per process logs resources every 10s, so if the
-# process dies we know the time of death within 10s and the resource trend up
-# to that moment. Guarded via threading.enumerate() because module-level flags
-# in app.py do NOT persist across Streamlit reruns (fresh namespace each time).
-if not any(t.name == "diag-heartbeat" for t in threading.enumerate()):
-    def _heartbeat():
-        while True:
-            time.sleep(10)
-            _slog(f"[hb] {_res_str()}")
-    threading.Thread(target=_heartbeat, daemon=True, name="diag-heartbeat").start()
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # User preferences (persisted to JSON)
@@ -113,6 +105,46 @@ def _load_prefs() -> dict:
 def _save_prefs(prefs: dict) -> None:
     _PREFS_PATH.write_text(json.dumps(prefs, indent=2))
 
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Daily newsletter control (daily_email/)
+# ─────────────────────────────────────────────────────────────────────────────
+def _export_scan_cache(why: str) -> int:
+    """Write daily_email/reports/scan_cache.json for the Daily Scan email.
+
+    Returns the number of tickers exported (0 on any failure). Never raises --
+    a failed export must not take down a scan or a sidebar click; the email has
+    its own gate and simply refuses to send on stale or thin data.
+    """
+    try:
+        nc = _newsletter_ctl()
+        con = storage._conn()
+        try:
+            meta = nc.refresh_scan_cache(con, n_universe=len(load_ticker_list()))
+        finally:
+            del con                      # release the locked cursor promptly
+        n = int(meta.get("n_scanned_session") or 0)
+        _slog(f"[scan-export] {why}: {n} ticker(s) for session {meta.get('session')}")
+        return n
+    except Exception as e:
+        _slog(f"[scan-export] {why}: failed: {e}")
+        return 0
+
+
+def _newsletter_ctl():
+    """Import daily_email/newsletter_control.py lazily.
+
+    daily_email/ is deliberately NOT a package: daily_close.py does a top-level
+    `import news_fetcher`, which only resolves with that directory itself on
+    sys.path. So put it on the path the same way daily_close.py does, rather
+    than adding an __init__.py that would break the scheduled job.
+    """
+    d = str(Path(__file__).parent / "daily_email")
+    if d not in sys.path:
+        sys.path.append(d)
+    import newsletter_control
+    return newsletter_control
+
 import pandas as pd
 import streamlit as st
 
@@ -121,21 +153,27 @@ from technical_fetcher import (
     fetch_and_store_bulk as fetch_technical_bulk_v2,
     refetch_unfinalized as _tf_refetch_unfinalized,
     refetch_stale_tickers as _tf_refetch_stale,
+    compute_indicators_history as _tf_compute_ind_history,
 )
 import fundamental_fetcher
 from fundamental_fetcher import fetch_fundamental
 from peers_fetcher import get_peer_valuations, clear_peer_cache
 import vpn_switcher
 from yf_session import get_fund_pool, close_thread_curl
-from indicators    import evaluate_all, score_indicators
+from indicators    import evaluate_all
+from scoring       import (compute_score, compute_tech_score, compute_fund_score,
+                           compute_trend_score)
 import storage
+import fx_rates
+import fx_display
+import ticker_fetcher
 import trigger_engine
 from trigger_engine import (
     TRIG_FIELD_OPTIONS, TRIG_FIELD_DISPLAY, TRIG_OP_OPTIONS,
     get_trigger_date_field_values,
 )
 from column_catalog import render_column_reference_tab
-from swing_analysis import analyze_swings, fetch_and_cache_swing_history
+from swing_analysis import analyze_swings, fetch_and_cache_swing_history, get_latest_quote_price
 import backtester as bt
 import ta
 from storage import (
@@ -151,6 +189,51 @@ from storage import (
     MAIN_IND_COLS, ALL_SUB_COLS, SUB_COLS,
 )
 
+
+# ── Cached data loaders ────────────────────────────────────────────────────────
+# Streamlit re-executes app.py on EVERY interaction (sort, filter, any widget),
+# so the per-tab data load ran ~5s of DB queries every time even though the
+# underlying data only changes on a scan or an edit. These @st.cache_data
+# wrappers key on `ver` (a data-version token = latest run_dt + an edit counter,
+# see scan_state.DATA_VERSION) so an interaction that doesn't change the data
+# hits the cache instead of the DB. `ver` must NOT be underscore-prefixed --
+# Streamlit excludes _-prefixed args from the cache key. Ticker lists are passed
+# as sorted tuples so a set with a different iteration order still keys the same.
+def _tset(tickers) -> tuple:
+    return tuple(sorted(set(tickers))) if tickers else ()
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cx_summaries(ver, tickers: tuple, datetimes: tuple, latest_only: bool) -> list[dict]:
+    return get_all_summaries(
+        tickers=list(tickers) if tickers else None,
+        datetimes=list(datetimes) if datetimes else None,
+        latest_only=latest_only,
+    )
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cx_fundamentals(ver, tickers: tuple) -> dict:
+    return get_all_fundamentals_for_run(list(tickers))
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cx_tech(ver, tickers: tuple) -> dict:
+    return get_tech_for_tickers(list(tickers))
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cx_returns(ver, tickers: tuple) -> dict:
+    return storage.compute_returns_for_tickers(list(tickers))
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cx_custom_returns(ver, tickers: tuple, start: str, end: str) -> dict:
+    return storage.get_custom_period_returns(list(tickers), start, end)
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cx_earnings(ver, tickers: tuple) -> dict:
+    return get_latest_earnings_for_tickers(list(tickers))
+
+def _bump_data_version() -> None:
+    """Invalidate the cached loaders after a user-facing write (edit/scan)."""
+    _scan_state.DATA_VERSION += 1
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
 # ─────────────────────────────────────────────────────────────────────────────
@@ -164,12 +247,26 @@ STATUS_OPTIONS = ["", "必買", "買", "等", "研究", "賭", "X"]
 SOURCE_OPTIONS = ["", "高分", "BO", "暴升", "財報升", "streak", "小紅書", "Twitter", "Reddit", "朋友", "其他"]
 
 TICKERS_FILE = Path(__file__).parent / "tickers.txt"
+ETF_FILE = Path(__file__).parent / "etfs.txt"
 
 # ── Value table column groups ──────────────────────────────────────────────────
 # IMPORTANT: Keep column_catalog.py in sync — update it whenever you add,
 # rename, or remove columns here or in _build_value_record().
 VALUE_COL_GROUPS: dict[str, list[str]] = {
     "User": ["Source", "Status"],
+    # Curated "high-potential / stage-2 momentum" screen: the columns the 8-trait
+    # screen filters on, grouped for convenience (several also appear in their
+    # native groups). New columns (Med Vol Ratio, MA50>MA100/MA100>MA150, 26W-low
+    # multiple, 20D Px%, Max RSI 60/90) computed in technical_fetcher.
+    "Momentum Screen": [
+        "Earns 1D Px%", "Earns 1D Vol%", "Last Earnings Date",
+        "Med Vol Ratio 60D%", "Med Vol Ratio 90D%",
+        "MA50>MA100", "MA100>MA150",
+        "x Above 26W Low", "26W Low Close",
+        "20D Px%", "From SMA200%", "From 20D High%",
+        "Max RSI 60D", "Max RSI 90D",
+        "SMA100", "From SMA100%",
+    ],
     # ── Indicator-derived groups (from analysis detail JSON) ──────────────────
     "Price & Volume — Daily (T1)": [
         "3M Avg Px%", "3M Avg Vol%", "12M Avg Px%", "12M Avg Vol%",
@@ -226,6 +323,7 @@ VALUE_COL_GROUPS: dict[str, list[str]] = {
     ],
     "Fundamentals": [
         "Mkt Cap ($B)", "Sector", "Industry", "Company Name", "Company Description",
+        "Financial Currency",
     ],
     "Earnings Detail": [
         "Next Earnings Date", "Next Earnings Time",
@@ -241,7 +339,7 @@ VALUE_COL_GROUPS: dict[str, list[str]] = {
     ],
     "Score": ["T Score", "F Score", "Score"],
     "Extended Valuation": [
-        "Beta", "Trailing PE", "Trailing EPS", "Forward EPS", "PEG Ratio", "Trailing PEG",
+        "Beta", "Trailing PE", "Trailing EPS", "Forward EPS", "PEG Ratio",
         "Div Yield%", "Div Rate", "Payout Ratio%",
         "Enterprise Value ($B)", "EV/EBITDA", "EV/Revenue",
         "Revenue/Share", "Cash/Share", "Book Value/Share",
@@ -527,7 +625,7 @@ TECH_DISPLAY_COL_MAP: dict[str, str] = {v: k for k, v in TECH_COL_MAP.items()}
 # Columns from tech_indicators that are boolean (rendered as ✅/❌)
 TECH_BOOL_COLS = {
     "Breakout 55D", "Breakout 3M",
-    "MA10>MA20", "MA20>MA50", "MA50>MA150", "MA150>MA200",
+    "MA10>MA20", "MA20>MA50", "MA50>MA100", "MA100>MA150", "MA50>MA150", "MA150>MA200",
     "Slope10>Slope20", "Slope20>Slope50", "Slope50>Slope150", "Slope150>Slope200",
     "5D High Now", "22D High Now", "52W High Now", "3M High Now", "3Y High Now",
     "5D Low Now",  "22D Low Now",  "52W Low Now",
@@ -568,11 +666,152 @@ _COL_FILTER_TEXT_CAT: dict[str, list[str]] = {
     ],
 }
 # Free-text contains-match columns (case-insensitive substring)
-_COL_FILTER_TEXT_SEARCH: set[str] = {"Industry", "Company Name"}
+_COL_FILTER_TEXT_SEARCH: set[str] = {"Industry", "Company Name", "Financial Currency"}
 _COL_FILTER_DATES = {"Q End Date", "A End Date", "Last Close Date", "Last Earnings Date", "Short Interest Date", "Next Earnings Date", "Swing High Date", "Swing Low Date"}
 _COL_FILTER_OPS   = [">=", "<=", ">", "<", "="]
 # All user-filterable value columns (ordered, deduplicated)
 _FILTERABLE_COLS  = [c for c in ALL_VALUE_COLS if c not in _COL_FILTER_SKIP]
+# Numeric-only filterable columns -- the pickable "second column" for
+# column-vs-column numeric comparisons (excludes emoji/bool, categorical,
+# free-text, and date columns).
+_NUMERIC_FILTER_COLS = [
+    c for c in _FILTERABLE_COLS
+    if c not in _COL_FILTER_EMOJI and c not in _COL_FILTER_TEXT_CAT
+    and c not in _COL_FILTER_TEXT_SEARCH and c not in _COL_FILTER_DATES
+]
+
+# ── ETF screener columns ───────────────────────────────────────────────────────
+# ETFs reuse the generic column-value filter + evaluator; only their column set
+# differs. Each spec entry: (display_name, source_field, source, kind) where
+# source is 't' (tech_indicators row), 'p' (etf_profile row) or None (special),
+# and kind drives display scaling: num/price/pct(raw %)/pct100(fraction→%)/
+# scaleB(→$B)/bool/text.
+_ETF_COL_SPEC: list[tuple[str, str | None, str | None, str]] = [
+    # Overview
+    ("Ticker",        None,               None, "text"),
+    ("Trend Score",   "trend_score",      "t",  "num"),
+    ("Close",         "close",            "t",  "price"),
+    ("Change %",      "daily_pct_change", "t",  "pct"),
+    ("Category",      "category",         "p",  "text"),
+    ("AUM ($B)",      "aum",              "p",  "scaleB"),
+    ("As Of",         "as_of_date",       "t",  "text"),
+    # Performance
+    ("1D %",          "ret_1d",           "t",  "pct"),
+    ("5D %",          "ret_5d",           "t",  "pct"),
+    ("10D %",         "ret_10d",          "t",  "pct"),
+    ("20D %",         "ret_20d",          "t",  "pct"),
+    ("60D %",         "ret_60d",          "t",  "pct"),
+    ("126D %",        "ret_126d",         "t",  "pct"),
+    ("252D %",        "ret_252d",         "t",  "pct"),
+    # Trend
+    ("From SMA20 %",  "pct_from_sma20",   "t",  "pct"),
+    ("From SMA50 %",  "pct_from_sma50",   "t",  "pct"),
+    ("From SMA100 %", "pct_from_sma100",  "t",  "pct"),
+    ("From SMA200 %", "pct_from_sma200",  "t",  "pct"),
+    ("From 52W High %","pct_from_52w_high","t", "pct"),
+    ("From 52W Low %", "pct_from_52w_low", "t", "pct"),
+    ("MA20>50",       "ma20_gt_ma50",     "t",  "bool"),
+    ("MA50>150",      "ma50_gt_ma150",    "t",  "bool"),
+    ("MA150>200",     "ma150_gt_ma200",   "t",  "bool"),
+    # Momentum / relative strength
+    ("RS SPY 20D",    "rs_spy_20d",       "t",  "num"),
+    ("RS SPY 60D",    "rs_spy_60d",       "t",  "num"),
+    ("RS SPY 126D",   "rs_spy_126d",      "t",  "num"),
+    ("Beta SPY 60D",  "beta_spy_60d",     "t",  "num"),
+    ("Corr SPY 60D",  "corr_spy_60d",     "t",  "num"),
+    ("RSI 14",        "rsi14",            "t",  "num"),
+    ("RSI Δ5D",       "rsi_change_5d",    "t",  "num"),
+    ("MACD Hist",     "macd_hist",        "t",  "num"),
+    # Volatility / risk
+    ("ATR %",         "atr_pct",          "t",  "pct"),
+    ("Real Vol 20D %","realized_vol_20d", "t",  "pct"),
+    ("Real Vol 60D %","realized_vol_60d", "t",  "pct"),
+    ("Vol Ratio",     "vol_ratio",        "t",  "num"),
+    ("BB Width",      "bb_width",         "t",  "num"),
+    ("BB Width %ile", "bb_width_percentile","t","pct"),
+    ("Max DD 63D %",  "max_drawdown_63d", "t",  "pct"),
+    ("Max DD 252D %", "max_drawdown_252d","t",  "pct"),
+    # Fund
+    # etf_profile stores these already normalised to percent (see etf_fetcher).
+    ("Expense %",     "expense_ratio",    "p",  "num"),
+    ("Yield %",       "yield_pct",        "p",  "num"),
+    ("YTD Ret %",     "ytd_return",       "p",  "num"),
+    ("3Y Ret %",      "three_year_return","p",  "num"),
+    ("5Y Ret %",      "five_year_return", "p",  "num"),
+    ("Beta 3Y",       "beta_3y",          "p",  "num"),
+    ("Fund Family",   "fund_family",      "p",  "text"),
+    ("NAV",           "nav",              "p",  "price"),
+    ("Avg Volume",    "avg_volume",       "p",  "num"),
+    # Custom period (src "r" = injected from get_custom_period_returns over the
+    # user-chosen date range; needs price_history, stored by etf_fetcher).
+    ("Cust Px%",      "Cust Px%",         "r",  "num"),
+    ("Cust Vol%",     "Cust Vol%",        "r",  "num"),
+    ("Cust Avg Px%",  "Cust Avg Px%",     "r",  "num"),
+    ("Cust Avg Vol%", "Cust Avg Vol%",    "r",  "num"),
+]
+ETF_VALUE_COL_GROUPS: dict[str, list[str]] = {
+    "Overview":   ["Ticker", "Trend Score", "Close", "Change %", "Category", "AUM ($B)", "As Of"],
+    "Performance":["1D %", "5D %", "10D %", "20D %", "60D %", "126D %", "252D %"],
+    "Trend":      ["From SMA20 %", "From SMA50 %", "From SMA100 %", "From SMA200 %",
+                   "From 52W High %", "From 52W Low %",
+                   "MA20>50", "MA50>150", "MA150>200"],
+    "Momentum/RS":["RS SPY 20D", "RS SPY 60D", "RS SPY 126D", "Beta SPY 60D",
+                   "Corr SPY 60D", "RSI 14", "RSI Δ5D", "MACD Hist"],
+    "Volatility/Risk": ["ATR %", "Real Vol 20D %", "Real Vol 60D %", "Vol Ratio",
+                        "BB Width", "BB Width %ile", "Max DD 63D %", "Max DD 252D %"],
+    "Fund":       ["Expense %", "Yield %", "YTD Ret %", "3Y Ret %", "5Y Ret %",
+                   "Beta 3Y", "Fund Family", "NAV", "Avg Volume"],
+    "Custom Period": ["Cust Px%", "Cust Vol%", "Cust Avg Px%", "Cust Avg Vol%"],
+}
+ETF_ALL_VALUE_COLS = [c for c, *_ in _ETF_COL_SPEC]
+_ETF_TEXT_COLS = {"Category", "Fund Family"}
+_ETF_BOOL_COLS = {"MA20>50", "MA50>150", "MA150>200"}
+# Not user-filterable: Ticker (identity) and As Of (informational date; the
+# "Latest close date only" checkbox handles freshness).
+_ETF_FILTER_SKIP = {"Ticker", "As Of"}
+ETF_FILTERABLE_COLS = [c for c in ETF_ALL_VALUE_COLS if c not in _ETF_FILTER_SKIP]
+ETF_NUMERIC_FILTER_COLS = [c for c in ETF_FILTERABLE_COLS
+                           if c not in _ETF_TEXT_COLS and c not in _ETF_BOOL_COLS]
+# Let the generic spec-builder treat ETF text/bool columns correctly. Adding
+# names here is harmless to the stock screen (stocks never carry these columns).
+_COL_FILTER_TEXT_SEARCH |= _ETF_TEXT_COLS
+_COL_FILTER_EMOJI |= _ETF_BOOL_COLS
+
+
+def _etf_cond(col: str, op: str, val: float) -> dict:
+    """Build one ETF numeric filter condition (vs a fixed value)."""
+    return {"col": col, "op": op, "numval": val, "mode": "vs value",
+            "col2": None, "factor": 1.0, "offset": 0.0}
+
+
+# Preset ETF filter groups (seeded into prefs['etf_filter_groups'] on first use).
+# Starting points — tune freely in the UI. Each group is a set of AND conditions.
+_ETF_PRESET_GROUPS: dict[str, dict] = {
+    # Strong, broad uptrend that is also beating the market.
+    "ETF Momentum": {"col_filt_conditions": [
+        _etf_cond("Trend Score", ">=", 60),
+        _etf_cond("60D %", ">=", 5),
+        _etf_cond("126D %", ">=", 10),
+        _etf_cond("RS SPY 126D", ">=", 1.05),
+        _etf_cond("From SMA200 %", ">=", 0),
+    ]},
+    # Cheap + income-oriented + not overbought (an ETF "value" proxy — ETFs have
+    # no PE-vs-peer, so low cost + yield + subdued RSI stand in).
+    "ETF Value (low-cost income)": {"col_filt_conditions": [
+        _etf_cond("Expense %", "<=", 0.20),
+        _etf_cond("Yield %", ">=", 2.0),
+        _etf_cond("RSI 14", "<=", 55),
+    ]},
+    # Room to run back toward the 52w high (upside), limited fresh downside
+    # (shallow recent drawdown, still near/above long-term support), trend intact.
+    "ETF Good Risk/Reward": {"col_filt_conditions": [
+        _etf_cond("From 52W High %", "<=", -12),
+        _etf_cond("Max DD 63D %", ">=", -18),
+        _etf_cond("From SMA200 %", ">=", -5),
+        _etf_cond("Trend Score", ">=", 45),
+        _etf_cond("RS SPY 126D", ">=", 0.95),
+    ]},
+}
 
 # Sub-indicator display labels (for column headers)
 SUB_DISPLAY = {
@@ -608,92 +847,115 @@ except Exception as _init_err:
 # ─────────────────────────────────────────────────────────────────────────────
 # Process-level startup tasks
 #
-# Previously guarded by st.session_state, which resets on every browser
-# reconnect.  Each reconnect spawned duplicate daemon threads AND ran
-# mark_old_tech_finalized() in the main Streamlit thread — which blocked on
-# _db_lock held by those daemon threads, preventing WebSocket heartbeats and
-# causing cascading "connection error" → reconnect → repeat cycles.
+# Previously guarded by a module-level dict + Lock intended to make each task
+# run "exactly once per Python process" -- but that guard didn't actually
+# work: the dict literal re-executes on every Streamlit rerun (each rerun
+# gets a fresh module namespace), so the "already ran" flags reset every
+# time. Confirmed via scan_debug.log: these threads were firing on ~every
+# rerun (990+ times), not once per process.
 #
-# Fix: guard with a module-level dict + Lock so each task runs exactly once
-# per Python process regardless of how many sessions connect or reconnect.
-# All DuckDB work moves into daemon threads so the main thread never blocks.
+# Fix: real persistent loop threads (while True: do_work(); sleep(interval)),
+# started once via a threading.enumerate() name-check -- the same guard the
+# heartbeat thread already uses successfully (process-level, unaffected by
+# module namespace resets). A guard swap alone isn't enough since these were
+# one-shot functions that exit after running; only converting them into
+# actual loops stops a fresh one from spawning on the very next rerun.
 # ─────────────────────────────────────────────────────────────────────────────
-_PROC_STARTUP_LOCK = threading.Lock()
-_PROC_STARTUP: dict = {
-    "finalized":  False,
-    "earnings":   False,
-    "post_earns": False,
-    "stale":      {"count": 0, "target": ""},
-}
+_STARTUP_TASK_POLL_SECS = 3600  # 1 hour -- shared re-check interval
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Process-level scan state — survives browser reconnects / session resets.
-# When a session disconnects and reconnects, the new session syncs from here
-# instead of seeing an empty state, which would leave the old scan running
-# headless alongside any newly launched scan.
-# ─────────────────────────────────────────────────────────────────────────────
-_PROC_SCAN_LOCK = threading.Lock()
-_PROC_SCAN: dict | None = None   # None = no scan running
+# Cross-rerun shared state (running-scan registry + stale-banner counts)
+# lives in scan_state.py -- a module defined THERE precisely because
+# imported modules survive Streamlit's per-rerun namespace recreation,
+# while anything defined here resets on every rerun. See scan_state.py's
+# docstring for the full history (progress bar invisible for auto-scans,
+# stop/overlap guards silently ineffective across executions).
+import scan_state as _scan_state
 
-with _PROC_STARTUP_LOCK:
-    if not _PROC_STARTUP["finalized"]:
-        _PROC_STARTUP["finalized"] = True
-        def _finalize_bg():
-            try:
-                storage.mark_old_tech_finalized()
-            except Exception as _e:
-                print(f"[startup] mark_old_tech_finalized failed: {_e}")
-        threading.Thread(target=_finalize_bg, daemon=True, name="startup-finalize").start()
 
-    if not _PROC_STARTUP["stale"]["target"]:
-        def _stale_check_bg():
-            try:
-                from market_calendar import get_last_trading_day_before_today, nyse_close_passed_today as _nyse_closed, et_today as _et_today
-                _target = _et_today().isoformat() if _nyse_closed() else get_last_trading_day_before_today()
-                if _target:
-                    _count = len(storage.get_tickers_with_stale_tech(_target))
-                    with _PROC_STARTUP_LOCK:
-                        _PROC_STARTUP["stale"]["count"] = _count
-                        _PROC_STARTUP["stale"]["target"] = _target
-            except Exception as _e:
-                print(f"[startup] stale check failed: {_e}")
-        threading.Thread(target=_stale_check_bg, daemon=True, name="startup-stale-check").start()
+def _finalize_loop() -> None:
+    while True:
+        try:
+            storage.mark_old_tech_finalized()
+        except Exception as _e:
+            print(f"[startup] mark_old_tech_finalized failed: {_e}")
+        time.sleep(_STARTUP_TASK_POLL_SECS)
 
-    if not _PROC_STARTUP["earnings"]:
-        _PROC_STARTUP["earnings"] = True
-        def _earnings_bg():
-            try:
-                _slog(f"[earnings] THREAD START  name={threading.current_thread().name}  exec_id={_SCRIPT_EXEC_ID}  {_res_str()}")
-                from earnings_fetcher import run_daily_fetch as _earnings_daily
-                from storage import get_latest_earnings_date as _get_latest_earnings_date
-                _since = _get_latest_earnings_date()
-                if _since:
-                    print(f"[earnings] Latest earnings date in DB: {_since} — fetching from there")
-                    _earnings_daily(since_date=_since)
-                else:
-                    _earnings_daily(lookback_days=7)
-                _slog(f"[earnings] THREAD DONE   name={threading.current_thread().name}  exec_id={_SCRIPT_EXEC_ID}  {_res_str()}")
-            except Exception as _e:
-                print(f"[earnings] Daily fetch failed: {_e}")
-        threading.Thread(target=_earnings_bg, daemon=True, name="earnings-daily").start()
 
-    if not _PROC_STARTUP["post_earns"]:
-        _PROC_STARTUP["post_earns"] = True
-        def _post_earns_bg():
-            try:
-                _slog(f"[post-earns] THREAD START  name={threading.current_thread().name}  exec_id={_SCRIPT_EXEC_ID}  {_res_str()}")
-                from earnings_fetcher import update_post_earns_columns as _update_post_earns, backfill_extended_columns as _backfill_earns
-                _update_post_earns()
-                _backfill_earns()
-                _slog(f"[post-earns] THREAD DONE   name={threading.current_thread().name}  exec_id={_SCRIPT_EXEC_ID}  {_res_str()}")
-            except Exception as _e:
-                print(f"[post-earns] Update failed: {_e}")
-        threading.Thread(target=_post_earns_bg, daemon=True, name="post-earns-update").start()
+def _refresh_stale_count() -> None:
+    """Recompute the stale-ticker banner count/target. Called by the hourly
+    loop below AND directly after any scan completes (_start_scan_thread's
+    _scan_entry), so the banner reflects reality promptly instead of
+    potentially showing a stale count for up to an hour after a scan fixes
+    it."""
+    try:
+        from market_calendar import last_completed_trading_day
+        _target = last_completed_trading_day()
+        if _target:
+            # Read tickers.txt directly: this runs on a thread started during
+            # module exec, before load_ticker_list() (defined further down)
+            # necessarily exists.
+            _active = ({t.strip() for t in TICKERS_FILE.read_text().split(",") if t.strip()}
+                       if TICKERS_FILE.exists() else set())
+            _count = len([t for t in storage.get_tickers_with_stale_tech(_target)
+                          if t in _active])
+            with _scan_state.PROC_SCAN_LOCK:
+                _scan_state.STARTUP["stale"]["count"] = _count
+                _scan_state.STARTUP["stale"]["target"] = _target
+    except Exception as _e:
+        print(f"[startup] stale check failed: {_e}")
+
+
+def _stale_check_loop() -> None:
+    while True:
+        _refresh_stale_count()
+        time.sleep(_STARTUP_TASK_POLL_SECS)
+
+
+def _earnings_loop() -> None:
+    while True:
+        try:
+            _slog(f"[earnings] CHECK START  {_res_str()}")
+            from earnings_fetcher import run_daily_fetch as _earnings_daily
+            from storage import get_latest_earnings_date as _get_latest_earnings_date
+            _since = _get_latest_earnings_date()
+            if _since:
+                print(f"[earnings] Latest earnings date in DB: {_since} — fetching from there")
+                _earnings_daily(since_date=_since)
+            else:
+                _earnings_daily(lookback_days=7)
+            _slog(f"[earnings] CHECK DONE  {_res_str()}")
+        except Exception as _e:
+            print(f"[earnings] Daily fetch failed: {_e}")
+        time.sleep(_STARTUP_TASK_POLL_SECS)
+
+
+def _post_earns_loop() -> None:
+    while True:
+        try:
+            _slog(f"[post-earns] CHECK START  {_res_str()}")
+            from earnings_fetcher import update_post_earns_columns as _update_post_earns, backfill_extended_columns as _backfill_earns
+            _update_post_earns()
+            _backfill_earns()
+            _slog(f"[post-earns] CHECK DONE  {_res_str()}")
+        except Exception as _e:
+            print(f"[post-earns] Update failed: {_e}")
+        time.sleep(_STARTUP_TASK_POLL_SECS)
+
+
+for _name, _target_fn in [
+    ("startup-finalize",    _finalize_loop),
+    ("startup-stale-check", _stale_check_loop),
+    ("earnings-daily",      _earnings_loop),
+    ("post-earns-update",   _post_earns_loop),
+]:
+    if not any(t.name == _name for t in threading.enumerate()):
+        _slog(f"[startup] LOOP START  name={_name}")
+        threading.Thread(target=_target_fn, daemon=True, name=_name).start()
 
 # Sync stale count into session_state on every rerun so the banner updates
 # once the background stale-check thread finishes.
-st.session_state["_stale_count"]       = _PROC_STARTUP["stale"]["count"]
-st.session_state["_stale_target_date"] = _PROC_STARTUP["stale"]["target"]
+st.session_state["_stale_count"]       = _scan_state.STARTUP["stale"]["count"]
+st.session_state["_stale_target_date"] = _scan_state.STARTUP["stale"]["target"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Session state init
@@ -713,8 +975,8 @@ _ss("scan_progress",          {})
 
 # Adopt any scan running from a prior session so a browser reconnect does not
 # orphan the background thread (and so a new "Run Scan" properly stops it).
-with _PROC_SCAN_LOCK:
-    _active_scan = _PROC_SCAN
+with _scan_state.PROC_SCAN_LOCK:
+    _active_scan = _scan_state.PROC_SCAN
 if _active_scan is not None:
     _prog = _active_scan.get("progress", {})
     if not _prog.get("finished"):
@@ -778,69 +1040,6 @@ def _f(v) -> float | None:
         return float(v) if v is not None else None
     except Exception:
         return None
-
-
-def compute_score(row: dict) -> float:
-    """Compute 0–100 composite score from analysis_runs sub-indicator columns.
-
-    Scoring rules (max 100):
-      T1/T2 pairs — price PASS → 2.5; price+vol both PASS → 5  (4 pairs × 5 = 20)
-      T3.1–T3.4   — each 5 pts                                  (4 × 5 = 20)
-      T4.1–T4.2   — each 5 pts                                  (2 × 5 = 10)
-      F1.1–F4.2   — each 5 pts                                  (8 × 5 = 40)
-      F5, F6      — each 5 pts                                  (2 × 5 = 10)
-    """
-    def p(col: str) -> bool:
-        return str(row.get(col, "NA")).upper() == "PASS"
-
-    s = 0.0
-    # T1 pairs: price only → 2.5; price + vol → 5
-    if p("T1_sub_3m_price"):  s += 2.5 + (2.5 if p("T1_sub_3m_vol") else 0)
-    if p("T1_sub_12m_price"): s += 2.5 + (2.5 if p("T1_sub_12m_vol") else 0)
-    # T2 pairs
-    if p("T2_sub_3m_price"):  s += 2.5 + (2.5 if p("T2_sub_3m_vol") else 0)
-    if p("T2_sub_12m_price"): s += 2.5 + (2.5 if p("T2_sub_12m_vol") else 0)
-    # T3 (each 5)
-    for c in ("T3_sub_ma10_20", "T3_sub_ma20_50", "T3_sub_ma50_150", "T3_sub_ma150_200"):
-        if p(c): s += 5
-    # T4 (each 5)
-    for c in ("T4_sub_has_big_up", "T4_sub_no_big_down"):
-        if p(c): s += 5
-    # F1–F4 sub-indicators (each 5)
-    for c in ("F1_sub_q_rev", "F1_sub_q_eps", "F2_sub_a_rev", "F2_sub_a_eps",
-              "F3_sub_q_rev_yoy", "F3_sub_q_eps_yoy", "F4_sub_a_rev_yoy", "F4_sub_a_eps_yoy"):
-        if p(c): s += 5
-    # F5, F6 main indicators (each 5)
-    for c in ("F5", "F6"):
-        if p(c): s += 5
-    return s
-
-
-def compute_tech_score(row: dict) -> float:
-    """Compute 0–50 technical score (T1–T4 only)."""
-    def p(col): return str(row.get(col, "NA")).upper() == "PASS"
-    s = 0.0
-    if p("T1_sub_3m_price"):  s += 2.5 + (2.5 if p("T1_sub_3m_vol") else 0)
-    if p("T1_sub_12m_price"): s += 2.5 + (2.5 if p("T1_sub_12m_vol") else 0)
-    if p("T2_sub_3m_price"):  s += 2.5 + (2.5 if p("T2_sub_3m_vol") else 0)
-    if p("T2_sub_12m_price"): s += 2.5 + (2.5 if p("T2_sub_12m_vol") else 0)
-    for c in ("T3_sub_ma10_20", "T3_sub_ma20_50", "T3_sub_ma50_150", "T3_sub_ma150_200"):
-        if p(c): s += 5
-    for c in ("T4_sub_has_big_up", "T4_sub_no_big_down"):
-        if p(c): s += 5
-    return s
-
-
-def compute_fund_score(row: dict) -> float:
-    """Compute 0–50 fundamental score (F1–F6 only)."""
-    def p(col): return str(row.get(col, "NA")).upper() == "PASS"
-    s = 0.0
-    for c in ("F1_sub_q_rev", "F1_sub_q_eps", "F2_sub_a_rev", "F2_sub_a_eps",
-              "F3_sub_q_rev_yoy", "F3_sub_q_eps_yoy", "F4_sub_a_rev_yoy", "F4_sub_a_eps_yoy"):
-        if p(c): s += 5
-    for c in ("F5", "F6"):
-        if p(c): s += 5
-    return s
 
 
 def _mkt_cap_b(v) -> float | None:
@@ -959,6 +1158,45 @@ def _build_value_record(ticker: str, detail: dict, row: dict, f_db: dict,
         v = info.get("earningsDate") or info.get("earningsTimestamp")
         return _earnings_ts_to_date_time(v)
 
+    # ── Currency conversion helpers ───────────────────────────────────────────
+    # Yahoo reports financial-statement figures (quarterly/annual revenue,
+    # EPS, net income, etc. plus the "spot" balance-sheet fields) in the
+    # COMPANY'S reporting currency (financial_currency), not necessarily USD.
+    # EXCEPTION: when the Finviz override fired at fetch time (a fresher
+    # quarter than Yahoo's), q_revenue/q_eps hold Finviz figures which are
+    # ALREADY USD -- the persisted q_rev_source/q_eps_source strings start
+    # with "Finviz" exactly when that happened, so conversion must be
+    # skipped for those two fields in that case (converting again produced
+    # e.g. TSM Q Revenue $39.4B -> "1.24" by applying the TWD rate to an
+    # already-USD number).
+    # The actual conversion + source-data sanity logic lives in fx_display.py
+    # so it is directly unit-testable -- these are thin closures over this
+    # row's currency/market-cap context.
+    _fin_currency = f_db.get("financial_currency")
+    _fx_cache = storage.get_fx_rates()
+    _q_rev_is_usd = str(f_db.get("q_rev_source") or "").startswith("Finviz")
+    _q_eps_is_usd = str(f_db.get("q_eps_source") or "").startswith("Finviz")
+    _mkt_cap_usd = _f(row.get("market_cap") or f_db.get("market_cap"))
+
+    def _to_usd(v):  # local-currency raw value -> USD raw value
+        return fx_display.to_usd(v, _fin_currency, _fx_cache)
+
+    def _flow_pair(q_raw, a_raw, q_already_usd=False):
+        """USD-convert a quarterly/annual flow pair with the unit-corruption
+        guard (see fx_display.flow_pair_usd). Returns (q_usd, a_usd,
+        q_blanked, a_blanked)."""
+        return fx_display.flow_pair_usd(q_raw, a_raw, _fin_currency, _fx_cache,
+                                        _mkt_cap_usd, q_already_usd=q_already_usd)
+
+    # Revenue pair computed once here because it feeds BOTH the raw
+    # "Q Rev"/"A Rev" columns (in the dict below) and the "($B)" columns
+    # (further down) -- one source of truth, identically guarded.
+    _rev_q_usd, _rev_a_usd, _rev_q_bad, _rev_a_bad = _flow_pair(
+        f_db.get("q_revenue") if f_db.get("q_revenue") is not None else f1.get("Q Revenue"),
+        f_db.get("a_revenue") if f_db.get("a_revenue") is not None else f2.get("Annual Revenue"),
+        q_already_usd=_q_rev_is_usd,
+    )
+
     rec = {
         "Ticker":              ticker,
         "Datetime":            row.get("analysis_datetime") or "",
@@ -1000,17 +1238,26 @@ def _build_value_record(ticker: str, detail: dict, row: dict, f_db: dict,
         "# Dn≥5%":        tc.get("big_dn_5p_count_90d"),
         "# Up≥10%":       t4.get("Big Up Days Count"),
         "# Dn≥10%":       t4.get("Big Down Days Count"),
-        # F1/F3 — quarterly (float)
-        "Q Rev":          _f(f1.get("Q Revenue") or f_db.get("q_revenue")),
-        "Q EPS":          _f(f1.get("Q EPS") or f_db.get("q_eps")),
+        # F1/F3 — quarterly (float). Displayed in USD via the guarded
+        # revenue pair computed above (currency-converted unless Finviz
+        # already supplied USD; unit-corrupted values blanked).
+        "Q Rev":          _rev_q_usd,
+        "Q EPS":          _f(f1.get("Q EPS") or f_db.get("q_eps")) if _q_eps_is_usd
+                          else _to_usd(f1.get("Q EPS") or f_db.get("q_eps")),
         "Q End Date":     f_db.get("q_end_date") or "N/A",
-        "Q Rev YoY%":     _f(f3.get("Q Revenue YoY %") or f_db.get("q_rev_yoy")),
-        "Q EPS YoY%":     _f(f3.get("Q EPS YoY %") or f_db.get("q_eps_yoy")),
-        # F2/F4 — annual (float)
-        "A Rev":          _f(f2.get("Annual Revenue") or f_db.get("a_revenue")),
-        "A EPS":          _f(f2.get("Annual EPS") or f_db.get("a_eps")),
+        # YoY blanked when the underlying quarterly value was unit-corrupted --
+        # the YoY was computed from the same bad series. Both this "Q Rev YoY%"
+        # and the "Q Revenue YoY%" column (set below) resolve to the SAME DB
+        # value (q_rev_yoy) so the two group views can never disagree. "Q EPS
+        # YoY%" is intentionally NOT set here -- it is set once, canonically,
+        # below (was previously set here too and silently overwritten).
+        "Q Rev YoY%":     None if _rev_q_bad else _f(f_db.get("q_rev_yoy")),
+        # F2/F4 — annual (float). Annual figures never get the Finviz
+        # override, so they are always local currency -> always converted.
+        "A Rev":          _rev_a_usd,
+        "A EPS":          _to_usd(f2.get("Annual EPS") or f_db.get("a_eps")),
         "A End Date":     f_db.get("a_end_date") or "N/A",
-        "A Rev YoY%":     _f(f4.get("Annual Revenue YoY %") or f_db.get("a_rev_yoy")),
+        "A Rev YoY%":     None if _rev_a_bad else _f(f4.get("Annual Revenue YoY %") or f_db.get("a_rev_yoy")),
         "A EPS YoY%":     _f(f4.get("Annual EPS YoY %") or f_db.get("a_eps_yoy")),
         # F5/F6 — valuation vs peers (float)
         "Fwd PE":         _f(f5.get("Ticker Fwd PE") or f_db.get("forward_pe")),
@@ -1054,8 +1301,16 @@ def _build_value_record(ticker: str, detail: dict, row: dict, f_db: dict,
         "ADX14":           _f(tc.get("adx14")),
         "+DI":             _f(tc.get("plus_di")),
         "-DI":             _f(tc.get("minus_di")),
-        "RVol 20D%":       _f(tc.get("realized_vol_20d")),
-        "RVol 60D%":       _f(tc.get("realized_vol_60d")),
+        "Real Vol 20D%":   _f(tc.get("realized_vol_20d")),
+        "Real Vol 60D%":   _f(tc.get("realized_vol_60d")),
+        # ── Momentum / high-potential screen ──────────────────────────────
+        "Max RSI 60D":       _f(tc.get("max_rsi_60d")),
+        "Max RSI 90D":       _f(tc.get("max_rsi_90d")),
+        "Med Vol Ratio 60D%": _f(tc.get("med_vol_ratio_60d")),
+        "Med Vol Ratio 90D%": _f(tc.get("med_vol_ratio_90d")),
+        "26W Low Close":     _f(tc.get("low_close_26w")),
+        "x Above 26W Low":   _f(tc.get("px_over_26w_low")),
+        "20D Px%":           _f(tc.get("ret_20d")),
         "Max DD 63D%":     _f(tc.get("max_drawdown_63d")),
         "Max DD 252D%":    _f(tc.get("max_drawdown_252d")),
         "OBV":             _f(tc.get("obv")),
@@ -1094,10 +1349,13 @@ def _build_value_record(ticker: str, detail: dict, row: dict, f_db: dict,
         "SMA10":           _f(tc.get("sma10")),
         "SMA20":           _f(tc.get("sma20")),
         "SMA50":           _f(tc.get("sma50")),
+        "SMA100":          _f(tc.get("sma100")),
         "SMA150":          _f(tc.get("sma150")),
         "SMA200":          _f(tc.get("sma200")),
         "MA10>MA20":       _bi(tc.get("ma10_gt_ma20")),
         "MA20>MA50":       _bi(tc.get("ma20_gt_ma50")),
+        "MA50>MA100":      _bi(tc.get("ma50_gt_ma100")),
+        "MA100>MA150":     _bi(tc.get("ma100_gt_ma150")),
         "MA50>MA150":      _bi(tc.get("ma50_gt_ma150")),
         "MA150>MA200":     _bi(tc.get("ma150_gt_ma200")),
         "Slope10>Slope20":   _bi(tc.get("slope10_gt_slope20")),
@@ -1112,6 +1370,7 @@ def _build_value_record(ticker: str, detail: dict, row: dict, f_db: dict,
         "From SMA10%":      _f(tc.get("pct_from_sma10")),
         "From SMA20%":      _f(tc.get("pct_from_sma20")),
         "From SMA50%":      _f(tc.get("pct_from_sma50")),
+        "From SMA100%":     _f(tc.get("pct_from_sma100")),
         "From SMA150%":     _f(tc.get("pct_from_sma150")),
         "From EMA9%":       _f(tc.get("pct_from_ema9")),
         "From EMA21%":      _f(tc.get("pct_from_ema21")),
@@ -1291,30 +1550,55 @@ def _build_value_record(ticker: str, detail: dict, row: dict, f_db: dict,
         f = _f(v)
         return round(f / 1e9, 2) if f is not None else None
 
+    # _fin_currency / _fx_cache / _to_usd are defined near the top of this
+    # function (before the main rec dict, which also needs them for the raw
+    # Q Rev / A Rev / Q EPS / A EPS columns). A spot conversion using the
+    # current rate, not a historical period-specific rate -- adequate for
+    # screening, not accounting-grade precision. market_cap is NOT
+    # converted: it's (USD share price) x shares for any US-exchange-listed
+    # ticker, already USD regardless of financial_currency.
+    def _b_fx(v):  # local-currency raw value -> USD $B
+        return _b(_to_usd(v))
+
+    def _f_fx(v):  # local-currency raw per-share/EPS value -> USD $
+        return _to_usd(v)
+
+    rec["Financial Currency"]     = _fin_currency or "N/A"
     rec["Beta"]                   = _f(f_db.get("beta"))
     rec["Trailing PE"]            = _f(f_db.get("trailing_pe"))
     rec["Trailing EPS"]           = _f(f_db.get("trailing_eps"))
     rec["Forward EPS"]            = _f(f_db.get("forward_eps"))
     rec["PEG Ratio"]              = _f(f_db.get("peg_ratio"))
-    rec["Trailing PEG"]           = _f(f_db.get("trailing_peg"))
     rec["Div Yield%"]             = round(_f(f_db.get("dividend_yield")) * 100, 4) \
                                     if f_db.get("dividend_yield") else None
     rec["Div Rate"]               = _f(f_db.get("dividend_rate"))
     rec["Payout Ratio%"]          = round(_f(f_db.get("payout_ratio")) * 100, 4) \
                                     if f_db.get("payout_ratio") else None
-    rec["Enterprise Value ($B)"]  = _b(f_db.get("enterprise_value"))
+    # Enterprise Value is recomputed from already-USD-converted components
+    # rather than converting Yahoo's raw enterpriseValue: Yahoo's own figure
+    # is itself already a mixed-currency number for foreign tickers (USD
+    # market cap + local-currency debt - local-currency cash), so applying a
+    # single FX rate to the whole thing would incorrectly also rescale the
+    # already-USD market-cap portion.
+    _mkt_cap_for_ev = _f(row.get("market_cap") or f_db.get("market_cap"))
+    _debt_usd = _to_usd(f_db.get("total_debt_spot"))
+    _cash_usd = _to_usd(f_db.get("total_cash"))
+    if _mkt_cap_for_ev is not None and _debt_usd is not None and _cash_usd is not None:
+        rec["Enterprise Value ($B)"] = round((_mkt_cap_for_ev + _debt_usd - _cash_usd) / 1e9, 2)
+    else:
+        rec["Enterprise Value ($B)"] = None
     rec["EV/EBITDA"]              = _f(f_db.get("ev_to_ebitda"))
     rec["EV/Revenue"]             = _f(f_db.get("ev_to_revenue"))
-    rec["Revenue/Share"]          = _f(f_db.get("revenue_per_share"))
-    rec["Cash/Share"]             = _f(f_db.get("total_cash_per_share"))
-    rec["Book Value/Share"]       = _f(f_db.get("book_value_per_share"))
+    rec["Revenue/Share"]          = _f_fx(f_db.get("revenue_per_share"))
+    rec["Cash/Share"]             = _f_fx(f_db.get("total_cash_per_share"))
+    rec["Book Value/Share"]       = _f_fx(f_db.get("book_value_per_share"))
     rec["Insiders%"]              = round(_f(f_db.get("held_pct_insiders")) * 100, 4) \
                                     if f_db.get("held_pct_insiders") else None
     rec["Institutions%"]          = round(_f(f_db.get("held_pct_institutions")) * 100, 4) \
                                     if f_db.get("held_pct_institutions") else None
-    rec["Total Cash ($B)"]        = _b(f_db.get("total_cash"))
-    rec["Total Debt ($B)"]        = _b(f_db.get("total_debt_spot"))
-    rec["FCF Spot ($B)"]          = _b(f_db.get("fcf_spot"))
+    rec["Total Cash ($B)"]        = _b_fx(f_db.get("total_cash"))
+    rec["Total Debt ($B)"]        = _b_fx(f_db.get("total_debt_spot"))
+    rec["FCF Spot ($B)"]          = _b_fx(f_db.get("fcf_spot"))
 
     # ── Avg $Vol / Mkt Cap% ────────────────────────────────────────────────────
     mkt_cap_raw = _f(row.get("market_cap") or f_db.get("market_cap"))
@@ -1325,69 +1609,57 @@ def _build_value_record(ticker: str, detail: dict, row: dict, f_db: dict,
     rec["Avg $Vol 50D / Mkt Cap%"] = round(avg_dvol_50 / mkt_cap_raw * 100, 4) \
                                       if avg_dvol_50 and mkt_cap_raw else None
 
-    # ── Income statement Q+A ──────────────────────────────────────────────────
-    rec["Q Revenue ($B)"]         = _b(f_db.get("q_revenue"))
-    rec["A Revenue ($B)"]         = _b(f_db.get("a_revenue"))
-    rec["Q Revenue YoY%"]         = _f(f_db.get("q_rev_yoy"))
-    rec["A Revenue YoY%"]         = _f(f_db.get("a_rev_yoy"))
-    rec["Q EPS ($)"]              = _f(f_db.get("q_eps"))
-    rec["A EPS ($)"]              = _f(f_db.get("a_eps"))
+    # ── Income statement + cash flow Q+A (flow metrics) ───────────────────────
+    # All USD-converted via the guarded pair helper: quarterly revenue/EPS
+    # skip conversion when the Finviz override already supplied USD (see
+    # _q_rev_is_usd/_q_eps_is_usd -- double-converting corrupted TSM), and
+    # unit-corrupted source values are blanked along with their YoY (Yahoo
+    # shipped CIG/CIG-C's latest quarter at exactly 1000x reality; a
+    # plausible-looking wrong number is worse than a blank).
+    rec["Q Revenue ($B)"]         = _b(_rev_q_usd)
+    rec["A Revenue ($B)"]         = _b(_rev_a_usd)
+    rec["Q Revenue YoY%"]         = None if _rev_q_bad else _f(f_db.get("q_rev_yoy"))
+    rec["A Revenue YoY%"]         = None if _rev_a_bad else _f(f_db.get("a_rev_yoy"))
+    rec["Q EPS ($)"]              = _f(f_db.get("q_eps")) if _q_eps_is_usd \
+                                    else _f_fx(f_db.get("q_eps"))
+    rec["A EPS ($)"]              = _f_fx(f_db.get("a_eps"))
     rec["Q EPS YoY%"]             = _f(f_db.get("q_eps_yoy"))
     rec["A EPS YoY%"]             = _f(f_db.get("a_eps_yoy"))
-    rec["Q Gross Profit ($B)"]    = _b(f_db.get("q_gross_profit"))
-    rec["A Gross Profit ($B)"]    = _b(f_db.get("a_gross_profit"))
-    rec["Q Gross Profit YoY%"]    = _f(f_db.get("q_gross_profit_yoy"))
-    rec["A Gross Profit YoY%"]    = _f(f_db.get("a_gross_profit_yoy"))
-    rec["Q Op Income ($B)"]       = _b(f_db.get("q_op_income"))
-    rec["A Op Income ($B)"]       = _b(f_db.get("a_op_income"))
-    rec["Q Op Income YoY%"]       = _f(f_db.get("q_op_income_yoy"))
-    rec["A Op Income YoY%"]       = _f(f_db.get("a_op_income_yoy"))
-    rec["Q Net Income ($B)"]      = _b(f_db.get("q_net_income"))
-    rec["A Net Income ($B)"]      = _b(f_db.get("a_net_income"))
-    rec["Q Net Income YoY%"]      = _f(f_db.get("q_net_income_yoy"))
-    rec["A Net Income YoY%"]      = _f(f_db.get("a_net_income_yoy"))
-    rec["Q EBITDA ($B)"]          = _b(f_db.get("q_ebitda"))
-    rec["A EBITDA ($B)"]          = _b(f_db.get("a_ebitda"))
-    rec["Q EBITDA YoY%"]          = _f(f_db.get("q_ebitda_yoy"))
-    rec["A EBITDA YoY%"]          = _f(f_db.get("a_ebitda_yoy"))
-    rec["Q R&D ($B)"]             = _b(f_db.get("q_rd"))
-    rec["A R&D ($B)"]             = _b(f_db.get("a_rd"))
-    rec["Q R&D YoY%"]             = _f(f_db.get("q_rd_yoy"))
-    rec["A R&D YoY%"]             = _f(f_db.get("a_rd_yoy"))
-
-    # ── Cash flow Q+A ─────────────────────────────────────────────────────────
-    rec["Q OCF ($B)"]             = _b(f_db.get("q_ocf"))
-    rec["A OCF ($B)"]             = _b(f_db.get("a_ocf"))
-    rec["Q OCF YoY%"]             = _f(f_db.get("q_ocf_yoy"))
-    rec["A OCF YoY%"]             = _f(f_db.get("a_ocf_yoy"))
-    rec["Q FCF ($B)"]             = _b(f_db.get("q_fcf"))
-    rec["A FCF ($B)"]             = _b(f_db.get("a_fcf"))
-    rec["Q FCF YoY%"]             = _f(f_db.get("q_fcf_yoy"))
-    rec["A FCF YoY%"]             = _f(f_db.get("a_fcf_yoy"))
-    rec["Q CapEx ($B)"]           = _b(f_db.get("q_capex"))
-    rec["A CapEx ($B)"]           = _b(f_db.get("a_capex"))
-    rec["Q CapEx YoY%"]           = _f(f_db.get("q_capex_yoy"))
-    rec["A CapEx YoY%"]           = _f(f_db.get("a_capex_yoy"))
+    for _qk, _ak, _yqk, _yak, _label in [
+        ("q_gross_profit", "a_gross_profit", "q_gross_profit_yoy", "a_gross_profit_yoy", "Gross Profit"),
+        ("q_op_income",    "a_op_income",    "q_op_income_yoy",    "a_op_income_yoy",    "Op Income"),
+        ("q_net_income",   "a_net_income",   "q_net_income_yoy",   "a_net_income_yoy",   "Net Income"),
+        ("q_ebitda",       "a_ebitda",       "q_ebitda_yoy",       "a_ebitda_yoy",       "EBITDA"),
+        ("q_rd",           "a_rd",           "q_rd_yoy",           "a_rd_yoy",           "R&D"),
+        ("q_ocf",          "a_ocf",          "q_ocf_yoy",          "a_ocf_yoy",          "OCF"),
+        ("q_fcf",          "a_fcf",          "q_fcf_yoy",          "a_fcf_yoy",          "FCF"),
+        ("q_capex",        "a_capex",        "q_capex_yoy",        "a_capex_yoy",        "CapEx"),
+    ]:
+        _qv, _av, _qbad, _abad = _flow_pair(f_db.get(_qk), f_db.get(_ak))
+        rec[f"Q {_label} ($B)"] = _b(_qv)
+        rec[f"A {_label} ($B)"] = _b(_av)
+        rec[f"Q {_label} YoY%"] = None if _qbad else _f(f_db.get(_yqk))
+        rec[f"A {_label} YoY%"] = None if _abad else _f(f_db.get(_yak))
 
     # ── Balance sheet Q+A ─────────────────────────────────────────────────────
-    rec["Q Total Debt ($B)"]      = _b(f_db.get("q_total_debt"))
-    rec["A Total Debt ($B)"]      = _b(f_db.get("a_total_debt"))
+    rec["Q Total Debt ($B)"]      = _b_fx(f_db.get("q_total_debt"))
+    rec["A Total Debt ($B)"]      = _b_fx(f_db.get("a_total_debt"))
     rec["Q Total Debt YoY%"]      = _f(f_db.get("q_total_debt_yoy"))
     rec["A Total Debt YoY%"]      = _f(f_db.get("a_total_debt_yoy"))
-    rec["Q Net Debt ($B)"]        = _b(f_db.get("q_net_debt"))
-    rec["A Net Debt ($B)"]        = _b(f_db.get("a_net_debt"))
+    rec["Q Net Debt ($B)"]        = _b_fx(f_db.get("q_net_debt"))
+    rec["A Net Debt ($B)"]        = _b_fx(f_db.get("a_net_debt"))
     rec["Q Net Debt YoY%"]        = _f(f_db.get("q_net_debt_yoy"))
     rec["A Net Debt YoY%"]        = _f(f_db.get("a_net_debt_yoy"))
-    rec["Q Cash ($B)"]            = _b(f_db.get("q_cash"))
-    rec["A Cash ($B)"]            = _b(f_db.get("a_cash"))
+    rec["Q Cash ($B)"]            = _b_fx(f_db.get("q_cash"))
+    rec["A Cash ($B)"]            = _b_fx(f_db.get("a_cash"))
     rec["Q Cash YoY%"]            = _f(f_db.get("q_cash_yoy"))
     rec["A Cash YoY%"]            = _f(f_db.get("a_cash_yoy"))
-    rec["Q Working Cap ($B)"]     = _b(f_db.get("q_working_cap"))
-    rec["A Working Cap ($B)"]     = _b(f_db.get("a_working_cap"))
+    rec["Q Working Cap ($B)"]     = _b_fx(f_db.get("q_working_cap"))
+    rec["A Working Cap ($B)"]     = _b_fx(f_db.get("a_working_cap"))
     rec["Q Working Cap YoY%"]     = _f(f_db.get("q_working_cap_yoy"))
     rec["A Working Cap YoY%"]     = _f(f_db.get("a_working_cap_yoy"))
-    rec["Q Total Assets ($B)"]    = _b(f_db.get("q_total_assets"))
-    rec["A Total Assets ($B)"]    = _b(f_db.get("a_total_assets"))
+    rec["Q Total Assets ($B)"]    = _b_fx(f_db.get("q_total_assets"))
+    rec["A Total Assets ($B)"]    = _b_fx(f_db.get("a_total_assets"))
     rec["Q Total Assets YoY%"]    = _f(f_db.get("q_total_assets_yoy"))
     rec["A Total Assets YoY%"]    = _f(f_db.get("a_total_assets_yoy"))
 
@@ -1404,14 +1676,73 @@ def load_ticker_list() -> list[str]:
     return []
 
 
+def load_etf_list() -> list[str]:
+    """ETF universe from etfs.txt (written by ticker_fetcher.py)."""
+    if ETF_FILE.exists():
+        return [t.strip() for t in ETF_FILE.read_text().split(",") if t.strip()]
+    return []
+
+
+def _build_etf_record(ticker: str, tech: dict, prof: dict,
+                      returns: dict | None = None) -> dict:
+    """Flatten a tech_indicators row + etf_profile row into the ETF value
+    record keyed by ETF display column names (see _ETF_COL_SPEC).
+
+    `returns`: optional {col: value} of custom-period returns (Cust Px% etc.)
+    computed from price_history over the user-chosen date range."""
+    rec: dict = {}
+    for disp, field, src, kind in _ETF_COL_SPEC:
+        if disp == "Ticker":
+            rec[disp] = ticker
+            continue
+        if src == "r":                       # custom-period returns (injected)
+            row = returns
+        else:
+            row = tech if src == "t" else prof
+        v = row.get(field) if row else None
+        if kind == "bool":
+            rec[disp] = "✅" if v is True else ("❌" if v is False else "⚪️")
+        elif v is None:
+            rec[disp] = None
+        elif kind == "scaleB":
+            try: rec[disp] = round(float(v) / 1e9, 2)
+            except (TypeError, ValueError): rec[disp] = None
+        elif kind == "pct100":
+            try: rec[disp] = round(float(v) * 100, 2)
+            except (TypeError, ValueError): rec[disp] = None
+        elif kind in ("price", "pct", "num"):
+            try: rec[disp] = round(float(v), 2)
+            except (TypeError, ValueError): rec[disp] = v
+        else:  # text (also normalises date objects like as_of_date to str)
+            rec[disp] = str(v)
+
+    # Trend Score is recomputed from the stored tech row on every read rather
+    # than taken from tech_indicators.trend_score, which is only a cache written
+    # at fetch time. Tuning a weight or band in scoring.py would otherwise need
+    # a full refetch of the ~5,700-name universe to show up; this way it lands
+    # on the next rerun. Falls back to the cached column if the row is too thin
+    # to score at all (compute_trend_score -> None).
+    if tech:
+        _ts = compute_trend_score(tech)
+        if _ts is not None:
+            rec["Trend Score"] = _ts
+    return rec
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Scan thread
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Batch scan settings
-SCAN_BATCH_SIZE     = 100   # tickers per bulk technical download
-SCAN_FUND_WORKERS   = 3     # parallel threads for fundamental + peer fetches (keep low to avoid Yahoo rate limits)
-SCAN_BATCH_COOLDOWN = 30    # seconds to rest between batches (give Yahoo Finance time to recover)
+SCAN_BATCH_SIZE     = 150   # tickers per bulk technical download
+SCAN_FUND_WORKERS   = 4     # parallel threads for fundamental + peer fetches (keep low to avoid Yahoo rate limits)
+# Adaptive cooldown: a fixed 30s rest between EVERY batch was wasteful when
+# nothing went wrong. Now: short rest after a clean batch (no rate-limited
+# tickers and no reactive VPN switch), full rest after a batch that showed
+# any sign of Yahoo rate-limiting -- same protection when it's actually
+# needed, near-zero cost when it isn't.
+SCAN_BATCH_COOLDOWN_CLEAN = 10   # seconds to rest after a batch with zero rate-limit failures
+SCAN_BATCH_COOLDOWN_DIRTY = 30   # seconds to rest after a batch that hit rate limiting
 
 # Mullvad VPN rotation — countries cycled through between batches
 VPN_COUNTRIES = ["us", "nl", "de", "se", "ch", "gb", "ca", "fr"]
@@ -1514,6 +1845,8 @@ def scan_thread_func(tickers, analysis_dt, daily_date, weekly_date,
             nonlocal consecutive_failures, vpn_switched_this_batch
             country = VPN_COUNTRIES[batch_num % len(VPN_COUNTRIES)]
             progress["current"] = f"{reason} — switching VPN to {country.upper()}…"
+            # Logged so a bad batch can be matched to the exit it ran through.
+            _slog(f"[scan] VPN SWITCH  after batch {batch_num} ({reason}) -> {country.upper()}")
             vpn_switcher.switch_server(
                 country,
                 log=lambda msg: progress.update({"current": msg}),
@@ -1529,10 +1862,21 @@ def scan_thread_func(tickers, analysis_dt, daily_date, weekly_date,
         valid_batch   = [t for t in batch if not _is_delisted(t)]
         skipped_count = len(batch) - len(valid_batch)
         if skipped_count:
+            _skips: dict[str, str] = {}
             for t in batch:
                 if _is_delisted(t):
                     err = bulk_tech.get(t, {}).get("error", "no price data")
                     progress["failures"][t] = {"reason": err, "missing": ["all tech data"]}
+                    _skips[t] = err
+            # Record the skip so the auto-scan poll treats these as attempted
+            # today -- otherwise a batch whose bulk download returned empty
+            # (delisted OR transient throttling) has no analysis_runs row and
+            # the 5-min poll relaunches the same batch all day. See storage
+            # scan_skip_log + _auto_scan_poll.
+            try:
+                storage.save_scan_skips(_skips, datetime.now(CST).date().isoformat())
+            except Exception as _e:
+                _slog(f"[scan] save_scan_skips failed: {_e}")
             done += skipped_count
             progress["done"] = done
 
@@ -1616,9 +1960,12 @@ def scan_thread_func(tickers, analysis_dt, daily_date, weekly_date,
 
         # ── Step 3: cooldown + optional proactive VPN switch ──────────────────
         if batch_start + SCAN_BATCH_SIZE < total and not stop_event.is_set():
-            _slog(f"[scan] COOLDOWN {SCAN_BATCH_COOLDOWN}s")
-            progress["current"] = f"Cooldown {SCAN_BATCH_COOLDOWN}s before next batch…"
-            for _ in range(SCAN_BATCH_COOLDOWN * 10):
+            _batch_had_failures = bool(rate_limited_tickers) or vpn_switched_this_batch
+            _cooldown = SCAN_BATCH_COOLDOWN_DIRTY if _batch_had_failures else SCAN_BATCH_COOLDOWN_CLEAN
+            _slog(f"[scan] COOLDOWN {_cooldown}s"
+                  + (" (rate-limit failures observed)" if _batch_had_failures else " (clean batch)"))
+            progress["current"] = f"Cooldown {_cooldown}s before next batch…"
+            for _ in range(_cooldown * 10):
                 if stop_event.is_set():
                     break
                 time.sleep(0.1)
@@ -1700,12 +2047,22 @@ def scan_thread_func(tickers, analysis_dt, daily_date, weekly_date,
     progress["current"]  = ""
     _slog(f"[scan] DONE  {done}/{total} tickers processed")
 
-    # Clear the module-level scan record so a reconnecting session doesn't
+    # Invalidate cached loaders so the finished scan's data is picked up
+    # (latest_run_dt also advances, but bump explicitly so it's immediate).
+    _bump_data_version()
+
+    # Export the scan for the Daily Scan email. It has to happen here: the
+    # newsletter runs as a separate process and DuckDB refuses every other
+    # connection while this app holds its writable one, so the email can only
+    # ever read a snapshot. This is the point where the data it needs has just
+    # been written and the connection is already in hand.
+    _export_scan_cache("after scan")
+
+    # Clear the process-level scan record so a reconnecting session doesn't
     # re-adopt a finished scan and block launching a fresh one.
-    global _PROC_SCAN
-    with _PROC_SCAN_LOCK:
-        if _PROC_SCAN is not None and _PROC_SCAN.get("stop_event") is stop_event:
-            _PROC_SCAN = None
+    with _scan_state.PROC_SCAN_LOCK:
+        if _scan_state.PROC_SCAN is not None and _scan_state.PROC_SCAN.get("stop_event") is stop_event:
+            _scan_state.PROC_SCAN = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1855,6 +2212,9 @@ def save_edits(original_rows: list[dict], edited_df: pd.DataFrame,
                 save_source_for_ticker(str(ticker), str(new_val) if new_val is not None else "")
             elif db_col in ("company_summary", "revenue_composition", "tech_pos", "fund_pos", "tech_neg", "fund_neg"):
                 save_user_field_for_ticker(str(ticker), db_col, str(new_val) if new_val is not None else "")
+
+    # Invalidate the cached loaders so the edits show on the next rerun.
+    _bump_data_version()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2263,10 +2623,21 @@ def render_scan_progress():
 
 @st.fragment(run_every=2)
 def _scan_progress_autorefresh():
-    """Auto-refreshes progress every 2 s without triggering a full-page rerun."""
-    prog = st.session_state.scan_progress
-    if prog:
-        render_scan_progress()
+    """Auto-refreshes progress every 2 s without triggering a full-page rerun.
+
+    Adopts the live progress dict from scan_state.PROC_SCAN each tick, so a
+    scan started ANYWHERE -- this session's sidebar button, another session,
+    or the headless auto-scan scheduler -- surfaces within 2 s in every open
+    tab, without needing a full-page rerun to run the top-of-script mirror.
+    Renders inside a stable container so run_every keeps firing while idle.
+    """
+    with _scan_state.PROC_SCAN_LOCK:
+        _active = _scan_state.PROC_SCAN
+    if _active is not None:
+        st.session_state.scan_progress = _active.get("progress", {})
+    with st.container():
+        if st.session_state.scan_progress:
+            render_scan_progress()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2551,12 +2922,17 @@ def _copy_tab_settings(src_id: str, dst_id: str) -> None:
     sk = f"filt_inds_{src_id}"
     if sk in st.session_state:
         st.session_state[f"filt_inds_{dst_id}"] = copy.deepcopy(st.session_state[sk])
-    # Column filter sub-keys
-    for col in st.session_state.get(f"col_filt_cols_{src_id}", []):
-        for prefix in ["col_filt_catvals", "col_filt_op", "col_filt_numval"]:
-            sk = f"{prefix}_{src_id}_{col}"
+    # Column filter rows (id list + counter + every per-row widget key)
+    for _base in [f"col_filt_rows_{src_id}", f"col_filt_nextid_{src_id}"]:
+        if _base in st.session_state:
+            st.session_state[_base.replace(src_id, dst_id, 1)] = copy.deepcopy(
+                st.session_state[_base])
+    for rid in st.session_state.get(f"col_filt_rows_{src_id}", []):
+        for field in _COL_FILTER_ROW_FIELDS:
+            sk = f"col_filt_{field}_{src_id}_{rid}"
             if sk in st.session_state:
-                st.session_state[f"{prefix}_{dst_id}_{col}"] = copy.deepcopy(st.session_state[sk])
+                st.session_state[f"col_filt_{field}_{dst_id}_{rid}"] = copy.deepcopy(
+                    st.session_state[sk])
     # Column group selection
     for sfx in [f"val_cols_{src_id}", f"_val_cols_shadow_{src_id}"]:
         if sfx in st.session_state:
@@ -2769,12 +3145,13 @@ def _actually_clear_filter_keys(tab_key: str) -> None:
         k = f"filt_vals_{tab_key}_{ind}"
         if k in st.session_state:
             del st.session_state[k]
-    # Clear column filter keys
-    st.session_state[f"col_filt_cols_{tab_key}"] = []
+    # Clear column filter rows + all per-row widget keys (also sweeps any
+    # legacy per-column keys, which share the same col_filt_{field}_ prefixes).
+    st.session_state[f"col_filt_rows_{tab_key}"]   = []
+    st.session_state[f"col_filt_nextid_{tab_key}"] = 0
+    st.session_state.pop(f"col_filt_cols_{tab_key}", None)  # legacy multiselect key
     stale = [k for k in st.session_state
-             if k.startswith(f"col_filt_op_{tab_key}_")
-             or k.startswith(f"col_filt_numval_{tab_key}_")
-             or k.startswith(f"col_filt_catvals_{tab_key}_")]
+             if any(k.startswith(f"col_filt_{f}_{tab_key}_") for f in _COL_FILTER_ROW_FIELDS)]
     for k in stale:
         del st.session_state[k]
 
@@ -2796,16 +3173,12 @@ def _actually_apply_filter_group(tab_key: str, group: dict) -> None:
     st.session_state[f"filt_inds_{tab_key}"] = group.get("selected_inds", [])
     for ind, vals in group.get("ind_vals", {}).items():
         st.session_state[f"filt_vals_{tab_key}_{ind}"] = vals
-    # Column filter
-    st.session_state[f"col_filt_cols_{tab_key}"] = group.get("col_filt_cols", [])
-    for col in group.get("col_filt_cols", []):
-        if col in _COL_FILTER_EMOJI or col in _COL_FILTER_TEXT_CAT:
-            st.session_state[f"col_filt_catvals_{tab_key}_{col}"] = group.get(f"_cfcatvals_{col}", [])
-        elif col in _COL_FILTER_TEXT_SEARCH:
-            st.session_state[f"col_filt_textval_{tab_key}_{col}"] = group.get(f"_cftextval_{col}", "")
-        else:
-            st.session_state[f"col_filt_op_{tab_key}_{col}"]     = group.get(f"_cfop_{col}", ">=")
-            st.session_state[f"col_filt_numval_{tab_key}_{col}"] = group.get(f"_cfval_{col}")
+    # Column filter — clear any existing rows, then load from the saved group
+    # (new col_filt_conditions format, or migrated legacy per-column format).
+    for _k in [k for k in st.session_state
+               if any(k.startswith(f"col_filt_{f}_{tab_key}_") for f in _COL_FILTER_ROW_FIELDS)]:
+        del st.session_state[_k]
+    _load_col_filter_conditions(tab_key, _col_filter_conditions_from_group(group))
 
 
 def _queue_filter_clear(tab_key: str) -> None:
@@ -2821,7 +3194,9 @@ def _queue_filter_group(tab_key: str, group: dict) -> None:
 def _process_pending_ops() -> None:
     """Apply any pending filter/column ops. Must be called before any widgets render."""
     _active_ids = [t["id"] for t in _load_prefs().get("scan_tabs", [{"id": "history"}])]
-    for tab_key in list(set(list(_TAB_FILTER_KEYS.keys()) + _active_ids)):
+    # "etf" is a non-stock filter tab (its own group namespace) — include it so
+    # its queued group-load / clear ops are applied before widgets render.
+    for tab_key in list(set(list(_TAB_FILTER_KEYS.keys()) + _active_ids + ["etf"])):
         # Filter pending ops
         clear_key = f"_pending_filt_clear_{tab_key}"
         group_key = f"_pending_filt_group_{tab_key}"
@@ -2837,6 +3212,163 @@ def _process_pending_ops() -> None:
             st.session_state[f"_val_cols_shadow_{tab_key}"] = cols
 
 
+# ── Column-value filter rows ──────────────────────────────────────────────────
+# Each row is one condition. A column may appear in multiple rows so it can be
+# compared against different values/columns (e.g. Close >= 1.1*SMA50 AND
+# Close <= 1.3*SMA200). Rows are identified by a stable integer id in
+# session_state[f"col_filt_rows_{tab}"]; per-row widget keys are
+# f"col_filt_{field}_{tab}_{rid}" for field in _COL_FILTER_ROW_FIELDS.
+# "numval" is the numeric number_input; "dateval" is the date text_input. They
+# are kept separate so a row whose column switches numeric<->date never feeds a
+# float into a text_input (which raises in Streamlit).
+_COL_FILTER_ROW_FIELDS = ("col", "op", "numval", "dateval", "catvals", "textval",
+                          "mode", "col2", "factor", "offset")
+
+
+def _cf_get(tab_key: str, rid, field, default=None):
+    return st.session_state.get(f"col_filt_{field}_{tab_key}_{rid}", default)
+
+
+def _col_filter_row_ids(tab_key: str) -> list:
+    return list(st.session_state.get(f"col_filt_rows_{tab_key}", []))
+
+
+def _build_col_row_spec(tab_key: str, rid):
+    """Return (col, spec) for one filter row, or (None, None) if incomplete."""
+    col = _cf_get(tab_key, rid, "col")
+    if not col:
+        return None, None
+    if col in _COL_FILTER_EMOJI or col in _COL_FILTER_TEXT_CAT:
+        catvals = _cf_get(tab_key, rid, "catvals", [])
+        if catvals:
+            return col, {"type": "cat", "vals": set(catvals)}
+    elif col in _COL_FILTER_TEXT_SEARCH:
+        val = _cf_get(tab_key, rid, "textval", "")
+        if val:
+            return col, {"type": "text", "val": val}
+    elif col in _COL_FILTER_DATES:
+        op   = _cf_get(tab_key, rid, "op", ">=")
+        mode = _cf_get(tab_key, rid, "mode", "vs value")
+        if mode == "vs column":
+            col2 = _cf_get(tab_key, rid, "col2")
+            if col2:
+                return col, {"type": "datecol", "op": op, "col2": col2}
+        else:
+            val = _cf_get(tab_key, rid, "dateval", "")
+            if val:
+                return col, {"type": "date", "op": op, "val": str(val)}
+    else:
+        op   = _cf_get(tab_key, rid, "op", ">=")
+        mode = _cf_get(tab_key, rid, "mode", "vs value")
+        if mode == "vs column":
+            col2 = _cf_get(tab_key, rid, "col2")
+            if col2:
+                return col, {"type": "numcol", "op": op, "col2": col2,
+                             "factor": float(_cf_get(tab_key, rid, "factor", 1.0) or 1.0),
+                             "offset": float(_cf_get(tab_key, rid, "offset", 0.0) or 0.0)}
+        else:
+            val = _cf_get(tab_key, rid, "numval")
+            if val is not None:
+                return col, {"type": "num", "op": op, "val": float(val)}
+    return None, None
+
+
+def _build_col_filter(tab_key: str) -> list:
+    """List of (col, spec) for all complete filter rows, in display order."""
+    out = []
+    for rid in _col_filter_row_ids(tab_key):
+        col, spec = _build_col_row_spec(tab_key, rid)
+        if spec is not None:
+            out.append((col, spec))
+    return out
+
+
+def _active_filter_columns(tab_key: str) -> list:
+    """Columns referenced by any filter row (primary col + comparison col2)."""
+    cols: list = []
+    for rid in _col_filter_row_ids(tab_key):
+        for fld in ("col", "col2"):
+            c = _cf_get(tab_key, rid, fld)
+            if c and c not in cols:
+                cols.append(c)
+    return cols
+
+
+def _col_filter_conditions_snapshot(tab_key: str) -> list:
+    """Serialise current filter rows to a list of plain-dict conditions."""
+    conditions = []
+    for rid in _col_filter_row_ids(tab_key):
+        col = _cf_get(tab_key, rid, "col")
+        if not col:
+            continue
+        cond = {"col": col}
+        if col in _COL_FILTER_EMOJI or col in _COL_FILTER_TEXT_CAT:
+            cond["catvals"] = _cf_get(tab_key, rid, "catvals", [])
+        elif col in _COL_FILTER_TEXT_SEARCH:
+            cond["textval"] = _cf_get(tab_key, rid, "textval", "")
+        elif col in _COL_FILTER_DATES:
+            cond["op"]      = _cf_get(tab_key, rid, "op", ">=")
+            cond["mode"]    = _cf_get(tab_key, rid, "mode", "vs value")
+            cond["col2"]    = _cf_get(tab_key, rid, "col2")
+            cond["dateval"] = _cf_get(tab_key, rid, "dateval", "")
+        else:
+            cond["op"]     = _cf_get(tab_key, rid, "op", ">=")
+            cond["numval"] = _cf_get(tab_key, rid, "numval")
+            cond["mode"]   = _cf_get(tab_key, rid, "mode", "vs value")
+            cond["col2"]   = _cf_get(tab_key, rid, "col2")
+            cond["factor"] = _cf_get(tab_key, rid, "factor", 1.0)
+            cond["offset"] = _cf_get(tab_key, rid, "offset", 0.0)
+        conditions.append(cond)
+    return conditions
+
+
+def _col_filter_conditions_from_group(group: dict) -> list:
+    """Read a saved group's column filters as a conditions list, migrating the
+    legacy per-column format (col_filt_cols + _cf*_{col}) when needed."""
+    conditions = group.get("col_filt_conditions")
+    if conditions is not None:
+        return conditions
+    conditions = []
+    for col in group.get("col_filt_cols", []):
+        cond = {"col": col}
+        if col in _COL_FILTER_EMOJI or col in _COL_FILTER_TEXT_CAT:
+            cond["catvals"] = group.get(f"_cfcatvals_{col}", [])
+        elif col in _COL_FILTER_TEXT_SEARCH:
+            cond["textval"] = group.get(f"_cftextval_{col}", "")
+        elif col in _COL_FILTER_DATES:
+            cond["op"]      = group.get(f"_cfop_{col}", ">=")
+            cond["mode"]    = group.get(f"_cfmode_{col}", "vs value")
+            cond["col2"]    = group.get(f"_cfcol2_{col}")
+            cond["dateval"] = group.get(f"_cfval_{col}") or ""  # legacy date value
+        else:
+            cond["op"]     = group.get(f"_cfop_{col}", ">=")
+            cond["numval"] = group.get(f"_cfval_{col}")
+            cond["mode"]   = group.get(f"_cfmode_{col}", "vs value")
+            cond["col2"]   = group.get(f"_cfcol2_{col}")
+            cond["factor"] = group.get(f"_cffactor_{col}", 1.0)
+            cond["offset"] = group.get(f"_cfoffset_{col}", 0.0)
+        conditions.append(cond)
+    return conditions
+
+
+def _load_col_filter_conditions(tab_key: str, conditions: list) -> None:
+    """Populate row session state from a conditions list. Call before widgets."""
+    rids = list(range(len(conditions)))
+    for rid, cond in zip(rids, conditions):
+        st.session_state[f"col_filt_col_{tab_key}_{rid}"]     = cond.get("col")
+        st.session_state[f"col_filt_catvals_{tab_key}_{rid}"] = cond.get("catvals", [])
+        st.session_state[f"col_filt_textval_{tab_key}_{rid}"] = cond.get("textval", "")
+        st.session_state[f"col_filt_op_{tab_key}_{rid}"]      = cond.get("op", ">=")
+        st.session_state[f"col_filt_numval_{tab_key}_{rid}"]  = cond.get("numval")
+        st.session_state[f"col_filt_dateval_{tab_key}_{rid}"] = cond.get("dateval", "")
+        st.session_state[f"col_filt_mode_{tab_key}_{rid}"]    = cond.get("mode", "vs value")
+        st.session_state[f"col_filt_col2_{tab_key}_{rid}"]    = cond.get("col2")
+        st.session_state[f"col_filt_factor_{tab_key}_{rid}"]  = cond.get("factor", 1.0) or 1.0
+        st.session_state[f"col_filt_offset_{tab_key}_{rid}"]  = cond.get("offset", 0.0) or 0.0
+    st.session_state[f"col_filt_rows_{tab_key}"]   = rids
+    st.session_state[f"col_filt_nextid_{tab_key}"] = len(rids)
+
+
 def _snapshot_filter_group(tab_key: str) -> dict:
     """Snapshot current filter state into a serialisable dict."""
     mapping = _TAB_FILTER_KEYS.get(tab_key, {})
@@ -2849,160 +3381,185 @@ def _snapshot_filter_group(tab_key: str) -> dict:
         k = f"filt_vals_{tab_key}_{ind}"
         ind_vals[ind] = st.session_state.get(k, ["PASS"])
     group["ind_vals"] = ind_vals
-    # Column filter snapshot
-    col_filt_cols = list(st.session_state.get(f"col_filt_cols_{tab_key}", []))
-    group["col_filt_cols"] = col_filt_cols
-    for col in col_filt_cols:
-        if col in _COL_FILTER_EMOJI or col in _COL_FILTER_TEXT_CAT:
-            group[f"_cfcatvals_{col}"] = st.session_state.get(f"col_filt_catvals_{tab_key}_{col}", [])
-        elif col in _COL_FILTER_TEXT_SEARCH:
-            group[f"_cftextval_{col}"] = st.session_state.get(f"col_filt_textval_{tab_key}_{col}", "")
-        else:
-            group[f"_cfop_{col}"]  = st.session_state.get(f"col_filt_op_{tab_key}_{col}", ">=")
-            group[f"_cfval_{col}"] = st.session_state.get(f"col_filt_numval_{tab_key}_{col}")
+    # Column filter snapshot — list of condition rows (a column may repeat)
+    group["col_filt_conditions"] = _col_filter_conditions_snapshot(tab_key)
     return group
 
 
-def render_indicator_filter(tab_key: str) -> tuple[dict[str, set[str]], dict]:
+def render_indicator_filter(
+    tab_key: str,
+    *,
+    filterable_cols: list[str] | None = None,
+    numeric_cols: list[str] | None = None,
+    show_indicator_filter: bool = True,
+    show_filter_groups: bool = True,
+    groups_key: str = "filter_groups",
+    default_key: str = "filter_default",
+) -> tuple[dict[str, set[str]], list]:
     """
     Renders per-indicator value filter UI inline.
     Returns (ind_filters, col_filter):
       ind_filters: {indicator_id: set_of_accepted_values} for active filters only.
-      col_filter:  {col_name: {"type":..., ...}} for active column value filters.
+      col_filter:  list of (col_name, {"type":..., ...}) condition rows; a column
+                   may appear more than once (compared to different values/cols).
     Includes clear/reset buttons, a filter group manager, and column value filter.
+
+    Optional params let a non-stock screen (e.g. the ETF tab) reuse the generic
+    column-value filter with its own column set:
+      filterable_cols  — column picker options (default: stock `_FILTERABLE_COLS`).
+      numeric_cols     — pickable "second column" for column-vs-column numeric
+                         compares (default: stock `_NUMERIC_FILTER_COLS`).
+      show_indicator_filter — render the T1–F6 PASS/FAIL section (stock-only).
+      show_filter_groups    — render the saved-filter-group manager (stock-only).
     """
+    filterable_cols = filterable_cols if filterable_cols is not None else _FILTERABLE_COLS
+    numeric_cols = numeric_cols if numeric_cols is not None else _NUMERIC_FILTER_COLS
     # ── Auto-load custom default group (once per session per tab) ─────────────
     _loaded_key = f"filt_group_loaded_{tab_key}"
-    if _loaded_key not in st.session_state:
+    if show_filter_groups and _loaded_key not in st.session_state:
         prefs = _load_prefs()
-        _migrate_filter_groups_global(prefs)
-        fd = prefs.get("filter_default", {}).get(tab_key)
-        fg = prefs.get("filter_groups", {})
+        if groups_key == "filter_groups":       # legacy migration is stock-only
+            _migrate_filter_groups_global(prefs)
+        fd = prefs.get(default_key, {}).get(tab_key)
+        fg = prefs.get(groups_key, {})
         st.session_state[_loaded_key] = True
         if fd and fd in fg:
             _queue_filter_group(tab_key, fg[fd])
             st.rerun()
 
-    # ── Indicator filter ──────────────────────────────────────────────────────
-    st.markdown("**Filter by Indicator Values**")
-    selected_inds = st.multiselect(
-        "Filter on indicators:",
-        options=MAIN_IND_COLS,
-        key=f"filt_inds_{tab_key}",
-        label_visibility="collapsed",
-        placeholder="Select indicators to filter by value…",
-    )
-
+    # ── Indicator filter (stock T1–F6 PASS/FAIL; N/A for ETFs) ─────────────────
     ind_filters: dict[str, set[str]] = {}
-    if selected_inds:
-        vcols = st.columns(min(len(selected_inds), 5))
-        for i, ind in enumerate(selected_inds):
-            with vcols[i % 5]:
-                vals = st.multiselect(
-                    f"{ind}:",
-                    options=["PASS", "PARTIAL", "FAIL", "NA"],
-                    default=["PASS"],
-                    format_func=lambda v: f"{EMOJI.get(v, v)} {v}",
-                    key=f"filt_vals_{tab_key}_{ind}",
-                )
-                if vals:
-                    ind_filters[ind] = set(vals)
+    if show_indicator_filter:
+        st.markdown("**Filter by Indicator Values**")
+        selected_inds = st.multiselect(
+            "Filter on indicators:",
+            options=MAIN_IND_COLS,
+            key=f"filt_inds_{tab_key}",
+            label_visibility="collapsed",
+            placeholder="Select indicators to filter by value…",
+        )
+        if selected_inds:
+            vcols = st.columns(min(len(selected_inds), 5))
+            for i, ind in enumerate(selected_inds):
+                with vcols[i % 5]:
+                    vals = st.multiselect(
+                        f"{ind}:",
+                        options=["PASS", "PARTIAL", "FAIL", "NA"],
+                        default=["PASS"],
+                        format_func=lambda v: f"{EMOJI.get(v, v)} {v}",
+                        key=f"filt_vals_{tab_key}_{ind}",
+                    )
+                    if vals:
+                        ind_filters[ind] = set(vals)
 
-    # ── Column value filter ────────────────────────────────────────────────────
+    # ── Column value filter (list of condition rows; a column may repeat) ───────
     st.markdown("**Filter by Column Values**")
-    col_filt_selected = st.multiselect(
-        "Filter on columns:",
-        options=_FILTERABLE_COLS,
-        key=f"col_filt_cols_{tab_key}",
-        label_visibility="collapsed",
-        placeholder="Select columns to filter by value…",
-    )
-    if col_filt_selected:
-        for col in col_filt_selected:
-            if col in _COL_FILTER_EMOJI:
-                st.multiselect(
-                    f"{col}",
-                    options=["✅", "❌", "⚪️"],
-                    key=f"col_filt_catvals_{tab_key}_{col}",
-                )
-            elif col in _COL_FILTER_TEXT_CAT:
-                st.multiselect(
-                    f"{col}",
-                    options=_COL_FILTER_TEXT_CAT[col],
-                    key=f"col_filt_catvals_{tab_key}_{col}",
-                )
-            elif col in _COL_FILTER_TEXT_SEARCH:
-                st.text_input(
-                    f"{col} contains:",
-                    key=f"col_filt_textval_{tab_key}_{col}",
-                    placeholder="partial match (case-insensitive)",
-                )
-            elif col in _COL_FILTER_DATES:
-                dc1, dc2, dc3 = st.columns([2, 1, 3])
-                with dc1:
-                    st.markdown(f"**{col}**")
-                with dc2:
-                    st.selectbox(
-                        f"op_{col}",
-                        options=_COL_FILTER_OPS,
-                        key=f"col_filt_op_{tab_key}_{col}",
-                        label_visibility="collapsed",
-                    )
-                with dc3:
-                    st.text_input(
-                        f"val_{col}",
-                        key=f"col_filt_numval_{tab_key}_{col}",
-                        label_visibility="collapsed",
-                        placeholder="YYYY-MM-DD",
-                    )
-            else:
-                nc1, nc2, nc3 = st.columns([2, 1, 3])
-                with nc1:
-                    st.markdown(f"**{col}**")
-                with nc2:
-                    st.selectbox(
-                        f"op_{col}",
-                        options=_COL_FILTER_OPS,
-                        key=f"col_filt_op_{tab_key}_{col}",
-                        label_visibility="collapsed",
-                    )
-                with nc3:
-                    st.number_input(
-                        f"val_{col}",
-                        key=f"col_filt_numval_{tab_key}_{col}",
-                        label_visibility="collapsed",
-                        value=None,
-                        placeholder="numeric value",
-                    )
-
-    # Build col_filter dict from current widget states
-    col_filter: dict = {}
-    for col in st.session_state.get(f"col_filt_cols_{tab_key}", []):
-        if col in _COL_FILTER_EMOJI or col in _COL_FILTER_TEXT_CAT:
-            catvals = st.session_state.get(f"col_filt_catvals_{tab_key}_{col}", [])
-            if catvals:
-                col_filter[col] = {"type": "cat", "vals": set(catvals)}
+    st.caption("Each row is one condition. Add the same column more than once to "
+               "compare it against different values or columns (all conditions "
+               "combine with AND).")
+    st.session_state.setdefault(f"col_filt_rows_{tab_key}", [])
+    st.session_state.setdefault(f"col_filt_nextid_{tab_key}", 0)
+    _rows = st.session_state[f"col_filt_rows_{tab_key}"]
+    for rid in list(_rows):
+      # Keyed container anchors each row so its internal st.columns child-count
+      # change (vs value ↔ vs column) stays isolated and doesn't shift the
+      # downstream Sort/checkbox rows (which would leave a ghost/overlap copy).
+      with st.container(key=f"colfilt_row_{tab_key}_{rid}"):
+        _hc1, _hc2 = st.columns([5, 1])
+        with _hc1:
+            col = st.selectbox(f"col_{rid}", options=filterable_cols, index=None,
+                               key=f"col_filt_col_{tab_key}_{rid}",
+                               placeholder="Select column…", label_visibility="collapsed")
+        with _hc2:
+            if st.button("🗑", key=f"col_filt_del_{tab_key}_{rid}",
+                         help="Remove this condition"):
+                st.session_state[f"col_filt_rows_{tab_key}"] = [x for x in _rows if x != rid]
+                for _f in _COL_FILTER_ROW_FIELDS:
+                    st.session_state.pop(f"col_filt_{_f}_{tab_key}_{rid}", None)
+                st.rerun()
+        if not col:
+            continue
+        if col in _COL_FILTER_EMOJI:
+            st.multiselect(f"vals_{rid}", options=["✅", "❌", "⚪️"],
+                           key=f"col_filt_catvals_{tab_key}_{rid}",
+                           label_visibility="collapsed")
+        elif col in _COL_FILTER_TEXT_CAT:
+            st.multiselect(f"vals_{rid}", options=_COL_FILTER_TEXT_CAT[col],
+                           key=f"col_filt_catvals_{tab_key}_{rid}",
+                           label_visibility="collapsed")
         elif col in _COL_FILTER_TEXT_SEARCH:
-            val = st.session_state.get(f"col_filt_textval_{tab_key}_{col}", "")
-            if val:
-                col_filter[col] = {"type": "text", "val": val}
+            st.text_input(f"contains_{rid}", key=f"col_filt_textval_{tab_key}_{rid}",
+                          placeholder="contains… (case-insensitive)",
+                          label_visibility="collapsed")
         elif col in _COL_FILTER_DATES:
-            op  = st.session_state.get(f"col_filt_op_{tab_key}_{col}", ">=")
-            val = st.session_state.get(f"col_filt_numval_{tab_key}_{col}", "")
-            if val:
-                col_filter[col] = {"type": "date", "op": op, "val": str(val)}
+            _dmode = st.radio(f"mode_{rid}", ["vs value", "vs column"],
+                              horizontal=True, key=f"col_filt_mode_{tab_key}_{rid}",
+                              label_visibility="collapsed")
+            dc1, dc2 = st.columns([1, 3])
+            with dc1:
+                st.selectbox(f"op_{rid}", options=_COL_FILTER_OPS,
+                             key=f"col_filt_op_{tab_key}_{rid}",
+                             label_visibility="collapsed")
+            with dc2:
+                if _dmode == "vs column":
+                    st.selectbox(f"col2_{rid}",
+                                 options=[c for c in sorted(_COL_FILTER_DATES) if c != col],
+                                 key=f"col_filt_col2_{tab_key}_{rid}", index=None,
+                                 placeholder="compare to date column…",
+                                 label_visibility="collapsed")
+                else:
+                    st.text_input(f"dval_{rid}", key=f"col_filt_dateval_{tab_key}_{rid}",
+                                  label_visibility="collapsed", placeholder="YYYY-MM-DD")
         else:
-            op  = st.session_state.get(f"col_filt_op_{tab_key}_{col}", ">=")
-            val = st.session_state.get(f"col_filt_numval_{tab_key}_{col}")
-            if val is not None:
-                col_filter[col] = {"type": "num", "op": op, "val": float(val)}
+            _nmode = st.radio(f"mode_{rid}", ["vs value", "vs column"],
+                              horizontal=True, key=f"col_filt_mode_{tab_key}_{rid}",
+                              label_visibility="collapsed")
+            if _nmode == "vs column":
+                nc1, nc2, nc3, nc4 = st.columns([1, 1, 3, 1])
+                with nc1:
+                    st.selectbox(f"op_{rid}", options=_COL_FILTER_OPS,
+                                 key=f"col_filt_op_{tab_key}_{rid}",
+                                 label_visibility="collapsed")
+                with nc2:
+                    st.number_input(f"factor_{rid}", value=1.0, step=0.1,
+                                    key=f"col_filt_factor_{tab_key}_{rid}",
+                                    label_visibility="collapsed", help="× second column")
+                with nc3:
+                    st.selectbox(f"col2_{rid}",
+                                 options=[c for c in numeric_cols if c != col],
+                                 key=f"col_filt_col2_{tab_key}_{rid}", index=None,
+                                 placeholder="× column…", label_visibility="collapsed")
+                with nc4:
+                    st.number_input(f"offset_{rid}", value=0.0, step=1.0,
+                                    key=f"col_filt_offset_{tab_key}_{rid}",
+                                    label_visibility="collapsed", help="+ offset")
+            else:
+                nc1, nc2 = st.columns([1, 3])
+                with nc1:
+                    st.selectbox(f"op_{rid}", options=_COL_FILTER_OPS,
+                                 key=f"col_filt_op_{tab_key}_{rid}",
+                                 label_visibility="collapsed")
+                with nc2:
+                    st.number_input(f"val_{rid}", key=f"col_filt_numval_{tab_key}_{rid}",
+                                    label_visibility="collapsed", value=None,
+                                    placeholder="numeric value")
+    if st.button("➕ Add condition", key=f"col_filt_add_{tab_key}"):
+        _nid = st.session_state[f"col_filt_nextid_{tab_key}"]
+        st.session_state[f"col_filt_nextid_{tab_key}"] = _nid + 1
+        st.session_state[f"col_filt_rows_{tab_key}"] = _rows + [_nid]
+        st.rerun()
 
-    # ── Custom filter groups manager ──────────────────────────────────────────
-    with st.expander("Manage filter groups"):
+    # Build col_filter: list of (col, spec) for all complete rows
+    col_filter = _build_col_filter(tab_key)
+
+    # ── Custom filter groups manager (stock tabs only) ────────────────────────
+    if show_filter_groups:
+      with st.expander("Manage filter groups"):
         prefs = _load_prefs()
-        _migrate_filter_groups_global(prefs)
-        fg = prefs.setdefault("filter_groups", {})
-        fd = prefs.get("filter_default", {}).get(tab_key)
+        if groups_key == "filter_groups":       # legacy migration is stock-only
+            _migrate_filter_groups_global(prefs)
+        fg = prefs.setdefault(groups_key, {})
+        fd = prefs.get(default_key, {}).get(tab_key)
         group_names = list(fg.keys())
 
         if fd:
@@ -3048,7 +3605,7 @@ def render_indicator_filter(tab_key: str) -> tuple[dict[str, set[str]], dict]:
                     st.rerun()
             with gg4:
                 if st.button("Set default", key=f"filt_setdef_{tab_key}"):
-                    prefs.setdefault("filter_default", {})[tab_key] = sel_group
+                    prefs.setdefault(default_key, {})[tab_key] = sel_group
                     _save_prefs(prefs)
                     st.success(f"'{sel_group}' set as default")
                     st.rerun()
@@ -3065,15 +3622,15 @@ def render_indicator_filter(tab_key: str) -> tuple[dict[str, set[str]], dict]:
                     new_n = filt_new_name.strip()
                     if new_n and new_n != sel_group:
                         fg[new_n] = fg.pop(sel_group)
-                        if prefs.get("filter_default", {}).get(tab_key) == sel_group:
-                            prefs["filter_default"][tab_key] = new_n
+                        if prefs.get(default_key, {}).get(tab_key) == sel_group:
+                            prefs[default_key][tab_key] = new_n
                         _save_prefs(prefs)
                         st.rerun()
             with rn3:
                 if st.button("Delete", key=f"filt_del_{tab_key}"):
                     fg.pop(sel_group, None)
-                    if prefs.get("filter_default", {}).get(tab_key) == sel_group:
-                        prefs["filter_default"].pop(tab_key, None)
+                    if prefs.get(default_key, {}).get(tab_key) == sel_group:
+                        prefs[default_key].pop(tab_key, None)
                     _save_prefs(prefs)
                     st.rerun()
         else:
@@ -3085,10 +3642,11 @@ def render_indicator_filter(tab_key: str) -> tuple[dict[str, set[str]], dict]:
         if st.button("Clear all filters", key=f"filt_clear_{tab_key}"):
             _queue_filter_clear(tab_key)
             st.rerun()
-    with bc2:
-        if st.button("Reset to default", key=f"filt_reset_{tab_key}"):
-            _queue_filter_clear(tab_key)
-            st.rerun()
+    if show_filter_groups:
+        with bc2:
+            if st.button("Reset to default", key=f"filt_reset_{tab_key}"):
+                _queue_filter_clear(tab_key)
+                st.rerun()
 
     return ind_filters, col_filter
 
@@ -3105,7 +3663,12 @@ def apply_indicator_filter(rows: list[dict],
 
 
 def _col_filter_passes(rec: dict, col: str, spec: dict) -> bool:
-    """Return True if a value-table record passes one column filter spec."""
+    """Return True if a value-table record passes one column filter spec.
+
+    Spec types: "cat", "text", "num"/"date" (vs a fixed value), and
+    "numcol"/"datecol" (vs a SECOND column). numcol compares
+    col1 <op> factor*col2 + offset; datecol compares the two ISO date strings.
+    """
     val = rec.get(col)
     if val is None:
         return False
@@ -3114,30 +3677,54 @@ def _col_filter_passes(rec: dict, col: str, spec: dict) -> bool:
         return str(val) in spec["vals"]
     if t == "text":
         return spec["val"].lower() in str(val).lower()
-    op, fv = spec["op"], spec["val"]
+
+    op = spec["op"]
+    def _cmp(a, b):  # works for floats and (ISO) date strings alike
+        return (op == "=" and a == b) or (op == ">" and a > b) \
+            or (op == "<" and a < b) or (op == ">=" and a >= b) \
+            or (op == "<=" and a <= b)
+
+    _BADDATE = ("N/A", "", "None", "nan")
+
+    if t == "numcol":
+        try:
+            n1 = float(val); n2 = float(rec.get(spec["col2"]))
+        except (TypeError, ValueError):
+            return False
+        # Round the computed target: factor*col2 introduces float noise
+        # (e.g. 1.1*100 = 110.00000000000001) that would break boundary
+        # equality; 9 dp keeps ample precision for financial values.
+        target = round(spec.get("factor", 1.0) * n2 + spec.get("offset", 0.0), 9)
+        return _cmp(round(n1, 9), target)
+    if t == "datecol":
+        s1, s2 = str(val), str(rec.get(spec["col2"]))
+        if s1 in _BADDATE or s2 in _BADDATE:
+            return False
+        return _cmp(s1, s2)
+
+    fv = spec["val"]
     if t == "date":
         sval = str(val)
-        if sval in ("N/A", "", "None", "nan"):
+        if sval in _BADDATE:
             return False
-        return (op == "=" and sval == fv) or (op == ">" and sval > fv) \
-            or (op == "<" and sval < fv) or (op == ">=" and sval >= fv) \
-            or (op == "<=" and sval <= fv)
-    # numeric
+        return _cmp(sval, fv)
+    # numeric (vs fixed value)
     try:
         nval = float(val)
     except (TypeError, ValueError):
         return False
-    return (op == "=" and nval == fv) or (op == ">" and nval > fv) \
-        or (op == "<" and nval < fv) or (op == ">=" and nval >= fv) \
-        or (op == "<=" and nval <= fv)
+    return _cmp(nval, fv)
 
 
-def apply_col_filter(tickers: list[str], col_filter: dict,
+def apply_col_filter(tickers: list[str], col_filter: list,
                      detail_map: dict, rows_by_ticker: dict,
                      fund_map: dict, tech_map: dict,
                      earnings_map: dict | None = None,
                      returns_map: dict | None = None) -> list[str]:
     """Return subset of tickers whose value-table records pass all column filters.
+
+    col_filter is a list of (col, spec) tuples (a column may appear more than
+    once); a ticker must satisfy every one of them (AND).
 
     returns_map must be supplied to filter correctly on any price_history-derived
     column (5D/1M/.../Cust/Trig Px%/Vol%) -- those columns are populated from
@@ -3160,7 +3747,7 @@ def apply_col_filter(tickers: list[str], col_filter: dict,
             em.get(t),
             rm.get(t),
         )
-        if all(_col_filter_passes(rec, col, spec) for col, spec in col_filter.items()):
+        if all(_col_filter_passes(rec, col, spec) for col, spec in col_filter):
             out.append(t)
     return out
 
@@ -3505,6 +4092,7 @@ def render_value_table(tickers: list[str], detail_map: dict,
                     orig_val = str(df.loc[ticker, disp_col]) if ticker in df.index else ""
                     if new_val != orig_val:
                         save_user_field_for_ticker(str(ticker), db_col, new_val)
+            _bump_data_version()   # invalidate cached loaders so edits show
             st.success("Saved.")
             st.rerun()
     else:
@@ -3518,10 +4106,224 @@ def render_value_table(tickers: list[str], detail_map: dict,
 DASHBOARD_TICKERS = ["SOXL", "DRAM", "QQQ", "VOO"]
 DASHBOARD_SOXL_RSI_BUY_THRESHOLD  = 35.0
 DASHBOARD_SOXL_RSI_SELL_THRESHOLD = 70.2
+# Recent NYSE sessions that must be present (gapless) for the SOXL RSI(14) to be
+# trusted. RSI is a Wilder EMA (alpha 1/14); 30 sessions carry ~89% of its
+# weight, so a gapless 30-day tail makes the value accurate to <1 RSI point.
+_RSI_GAPLESS_SESSIONS = 30
 
 st.set_page_config(page_title="Stock Analysis Tool", page_icon="📈", layout="wide")
 st.title("📈 Stock Analysis Tool")
 st.caption("Evaluates stocks across 10 technical & fundamental indicators · Times in CST")
+
+# ── Daily newsletter control ─────────────────────────────────────────────────
+# Polled rather than rendered once, for two reasons: a run launched from here
+# lives in a detached subprocess that finishes minutes later with nothing to
+# trigger a rerun, and launchd starts and finishes runs from outside this
+# process entirely. A fragment reruns only itself, so polling never disturbs
+# scan progress or filter widget state elsewhere on the page.
+def _nl_msg(kind: str, text: str) -> None:
+    """Stash an action result so it survives the fragment rerun that follows."""
+    st.session_state["_nl_msg"] = (kind, text, time.time())
+
+
+def _nl_rerun() -> None:
+    """Rerun just this panel, falling back to a full rerun.
+
+    scope="fragment" is only legal *during* a fragment rerun. A click that lands
+    on a full script run instead raises StreamlitAPIException and takes the whole
+    sidebar down with it, so the narrow scope is an optimisation, never a
+    requirement. RerunException derives from BaseException, not from
+    StreamlitAPIException, so a successful rerun still propagates.
+    """
+    try:
+        st.rerun(scope="fragment")
+    except st.errors.StreamlitAPIException:
+        st.rerun()
+
+
+def _nl_dow(iso: str | None) -> str:
+    try:
+        return date.fromisoformat(iso).strftime("%a")
+    except Exception:
+        return "?"
+
+
+@st.fragment(run_every=15)
+def _render_newsletter_panel() -> None:
+    nc = _newsletter_ctl()
+    try:
+        sched = nc.schedule_state()
+        run_st = nc.manual_run_state()
+        hlth = nc.health()
+        last_session, sent_at = nc.last_sent()
+        recips, rsource = nc.get_recipients()
+    except Exception as exc:
+        st.error(f"Newsletter status unavailable: {type(exc).__name__}: {exc}")
+        return
+
+    _msg = st.session_state.get("_nl_msg")
+    if _msg and time.time() - _msg[2] < 30:
+        {"success": st.success, "error": st.error}.get(_msg[0], st.info)(_msg[1])
+    elif _msg:
+        st.session_state.pop("_nl_msg", None)
+
+    launchd_pid = sched.get("pid")
+    manual_running = bool(run_st.get("running"))
+    running = manual_running or bool(launchd_pid)
+
+    # ── Badge, and the single action that matches it ─────────────────────────
+    if running:
+        if manual_running:
+            _el = int(run_st.get("elapsed_s") or 0)
+            st.markdown(f"🟡 **Running** · {_el // 60}m {_el % 60:02d}s")
+            if st.button("⏹ Cancel run", key="nl_cancel", width="stretch"):
+                ok, msg = nc.cancel_manual_run()
+                _nl_msg("success" if ok else "error", msg)
+                _nl_rerun()
+        else:
+            st.markdown(f"🟡 **Running** — started by the schedule (pid {launchd_pid})")
+    elif not sched["installed"]:
+        st.markdown("⚪️ **Not installed**")
+        st.caption("The launchd job has never been installed on this Mac.")
+        if st.button("Install & start", key="nl_install", width="stretch", type="primary"):
+            ok, msg = nc.start_schedule()
+            _nl_msg("success" if ok else "error", msg)
+            _nl_rerun()
+    elif sched["loaded"] and not sched["in_sync"]:
+        st.markdown("🟠 **Schedule out of date**")
+        st.caption("The installed job differs from the plist in the repo.")
+        if st.button("Reinstall schedule", key="nl_reinstall", width="stretch"):
+            ok, msg = nc.start_schedule()
+            _nl_msg("success" if ok else "error", msg)
+            _nl_rerun()
+    elif sched["on"]:
+        st.markdown("🟢 **Scheduled**")
+        _nxt = nc.next_fire_dt()
+        if _nxt:
+            st.caption(f"Next attempt {_nxt:%a %d %b, %H:%M} ET")
+        if st.button("⏸ Stop schedule", key="nl_stop", width="stretch"):
+            ok, msg = nc.stop_schedule()
+            _nl_msg("success" if ok else "error", msg)
+            _nl_rerun()
+    else:
+        st.markdown("🔴 **Stopped**")
+        st.caption("No newsletter will go out until this is started again.")
+        if st.button("▶ Start schedule", key="nl_start", width="stretch", type="primary"):
+            ok, msg = nc.start_schedule()
+            _nl_msg("success" if ok else "error", msg)
+            _nl_rerun()
+
+    # ── Delivery history ─────────────────────────────────────────────────────
+    if last_session:
+        _when = f" · {sent_at:%d %b %H:%M}" if sent_at else ""
+        st.caption(f"**Last sent** {last_session} ({_nl_dow(last_session)}){_when}")
+    else:
+        st.caption("**Last sent** — never")
+
+    # Daily Scan is a second, independent email: it rides the same run but has
+    # its own sent-ledger entry and its own completeness gate, so it can be
+    # pending long after the close report has gone out.
+    try:
+        _sc = nc.scan_state()
+    except Exception:
+        _sc = None
+    if _sc:
+        if _sc["blocked"]:
+            st.caption(f"**Scan email** ⏳ {_sc['blocked']}")
+        elif _sc["sent"]:
+            st.caption(f"**Scan email** sent · {_sc['n_scanned']:,}"
+                       + (f"/{_sc['n_universe']:,}" if _sc["n_universe"] else "")
+                       + " scanned")
+        else:
+            st.caption(f"**Scan email** ready · {_sc['n_scanned']:,}"
+                       + (f"/{_sc['n_universe']:,}" if _sc["n_universe"] else "")
+                       + " scanned")
+    st.caption(f"**To** {', '.join(recips)}" if recips
+               else "**To** ⚠️ no recipients configured")
+
+    if hlth.get("last_outcome") == "error":
+        st.error(f"Last run failed: {hlth.get('last_detail') or 'see the log'}")
+    elif sched.get("last_exit_code"):
+        st.warning(f"The schedule's last run exited {sched['last_exit_code']}.")
+
+    # ── Missing session + manual send ────────────────────────────────────────
+    # A missing session needs NO --force: the trading-day gate in daily_close.py
+    # is gone, so a completed-but-unsent session is now sendable on any later
+    # day, and the staleness and no-clobber guards stay armed. Only a deliberate
+    # resend of an already-sent session forces past them.
+    missing = hlth.get("missing")
+    if missing:
+        st.warning(f"⚠️ {missing} ({_nl_dow(missing)}) was never sent")
+
+    allow_resend = st.checkbox(
+        "allow resend of an already-sent session",
+        key="nl_allow_resend",
+        help="Re-sends a session listed in sent_sessions.txt, and lets the run "
+             "overwrite its archived report.",
+    )
+    if missing:
+        _label, _force, _disabled = f"📤 Send {missing} now", False, running
+    elif allow_resend and last_session:
+        _label, _force, _disabled = f"🔁 Resend {last_session}", True, running
+    else:
+        _label, _force, _disabled = "📤 Send now", False, True
+
+    if st.button(_label, key="nl_send", width="stretch",
+                 type="primary" if missing and not running else "secondary",
+                 disabled=_disabled,
+                 help=None if (missing or running) else
+                      "Every completed session has been sent. Tick the box above "
+                      "to send one again."):
+        # Streamlit holds the only writable DuckDB connection for its whole
+        # lifetime, so the subprocess cannot open the DB and would fall back to
+        # whatever universe snapshot was last written. Refresh it here, where
+        # the connection already exists.
+        _n_uni = 0
+        try:
+            _con = storage._conn()
+            _n_uni = nc.refresh_universe_cache(_con)
+            del _con
+        except Exception as _exc:
+            _slog(f"[newsletter] universe cache refresh failed: {_exc}")
+        # Same reasoning for the scan snapshot the Daily Scan email reads.
+        _n_scan = _export_scan_cache("send-now")
+        ok, msg = nc.start_manual_run(force=_force, email=True)
+        if ok and _n_uni:
+            msg = (f"{msg} Caches refreshed ({_n_uni:,} stocks, "
+                   f"{_n_scan:,} scanned).")
+        _nl_msg("success" if ok else "error", msg)
+        _nl_rerun()
+
+    # ── Recipients ───────────────────────────────────────────────────────────
+    with st.expander("✏️ Recipients"):
+        if rsource == "recipients.json":
+            st.caption("Source: `recipients.json` (overrides NEWSLETTER_TO in .env)")
+        else:
+            st.caption("Source: `NEWSLETTER_TO` in .env — saving here creates "
+                       "`recipients.json`, which then takes precedence.")
+        if "nl_recipients_text" not in st.session_state:
+            st.session_state["nl_recipients_text"] = "\n".join(recips)
+        st.text_area("One address per line", key="nl_recipients_text", height=90)
+        _c1, _c2 = st.columns(2)
+        if _c1.button("Save", key="nl_save_recips", width="stretch", type="primary"):
+            _lines = [ln.strip() for ln in
+                      st.session_state["nl_recipients_text"].splitlines() if ln.strip()]
+            ok, err = nc.set_recipients(_lines)
+            _nl_msg("success" if ok else "error",
+                    f"Saved {len(_lines)} recipient(s)." if ok else err)
+            _nl_rerun()
+        if _c2.button("Reset", key="nl_reset_recips", width="stretch"):
+            st.session_state["nl_recipients_text"] = "\n".join(recips)
+            _nl_rerun()
+
+    # ── Log ──────────────────────────────────────────────────────────────────
+    with st.expander("Log"):
+        _cache_asof = nc.universe_cache_asof()
+        if _cache_asof:
+            st.caption(f"Universe cache as of {_cache_asof}")
+        _tail = nc.log_tail(nc.MANUAL_LOG, 20) or nc.log_tail(nc.DAILY_LOG, 20)
+        st.code("\n".join(_tail) or "(no log yet)", language="text")
+
 
 # ── Index dashboard ───────────────────────────────────────────────────────────
 # Refreshed by _refresh_index_dashboard() (background thread spawned from
@@ -3548,12 +4350,31 @@ def _render_index_dashboard():
             "</style>",
             unsafe_allow_html=True,
         )
+        # "Last updated date" = the freshest as-of date across all figures.
+        # Any figure whose own as-of date is behind it is flagged so a stale
+        # metric (e.g. RSI computed from settled data while the close was
+        # advanced via the live-quote fallback) is never silently shown as
+        # current. Dates are ISO strings, so max() is chronological.
+        _all_asof = [v.get("close_date") for v in _dash_snap.values() if v.get("close_date")]
+        _all_asof += [v.get("rsi_date") for v in _dash_snap.values() if v.get("rsi_date")]
+        _ref_asof = max(_all_asof) if _all_asof else None
+
+        def _asof_note(d):
+            # d: ISO 'YYYY-MM-DD' or None. Return "as of DD/MM" only when it
+            # lags the reference date; None means "current, no indicator".
+            if d and _ref_asof and d != _ref_asof:
+                return f"as of {d[8:10]}/{d[5:7]}"
+            return None
+
         with st.container(key="index_dashboard"):
             _dash_cols = st.columns(5)
             _soxl = _dash_snap.get("SOXL", {})
             with _dash_cols[0]:
                 _rsi = _soxl.get("rsi_14")
                 st.metric("SOXL RSI 14", f"{_rsi:.1f}" if _rsi is not None else "N/A")
+                _rsi_note = _asof_note(_soxl.get("rsi_date"))
+                if _rsi_note:
+                    st.caption(f"⚠️ {_rsi_note}")
                 if _rsi is not None:
                     if _rsi <= DASHBOARD_SOXL_RSI_BUY_THRESHOLD:
                         st.success(f"🟢 Buy (RSI ≤ {DASHBOARD_SOXL_RSI_BUY_THRESHOLD:.0f})")
@@ -3568,6 +4389,9 @@ def _render_index_dashboard():
                         value=f"${_close:.2f}" if _close is not None else "N/A",
                         delta=f"{_chg:+.2f}%" if _chg is not None else None,
                     )
+                    _close_note = _asof_note(_row.get("close_date"))
+                    if _close_note:
+                        st.caption(f"⚠️ {_close_note}")
         _updates = [r["updated_at"] for r in _dash_snap.values() if r.get("updated_at")]
         if _updates:
             st.caption(f"Last updated: {min(_updates).strftime('%d/%m/%Y %H:%M:%S')} CST")
@@ -3602,6 +4426,20 @@ with st.sidebar:
         help="Rotates Mullvad server after each batch to avoid rate limiting. Requires Mullvad CLI.",
     )
 
+    def _on_auto_scan_toggle() -> None:
+        p = _load_prefs()
+        p["auto_scan_enabled"] = st.session_state["auto_scan_enabled_cb"]
+        _save_prefs(p)
+
+    st.checkbox(
+        "Auto-run market scan at 4:30pm ET",
+        value=_load_prefs().get("auto_scan_enabled", True),
+        key="auto_scan_enabled_cb",
+        help="Automatically scans all tickers.txt tickers ~30 min after NYSE close "
+             "on trading days, as long as this Streamlit process is running.",
+        on_change=_on_auto_scan_toggle,
+    )
+
     run_btn      = st.button("▶ Run Market Scan", type="primary", width="stretch")
     run_unseen_btn = st.button(
         "▶ Run Unseen Today",
@@ -3616,6 +4454,46 @@ with st.sidebar:
         help="Re-scans tickers whose Close/Change% is from a prior trading day.",
     )
     st.divider()
+
+    # ── Ticker universe refresh (NASDAQ Trader symbol directory) ──────────────
+    with st.expander("🔄 Ticker universe"):
+        st.caption(
+            "Refresh the US-listed symbol universe from the NASDAQ Trader "
+            "directory. Writes **tickers_common.txt** (common stocks / ADRs — "
+            "kept separate from the in-use tickers.txt for comparison) and "
+            "**etfs.txt** (ETFs / ETNs / closed-end funds)."
+        )
+        if st.button("Fetch latest ticker lists", width="stretch",
+                     key="refresh_ticker_universe_btn"):
+            with st.spinner("Downloading NASDAQ Trader symbol directory…"):
+                try:
+                    st.session_state["_ticker_refresh_result"] = \
+                        ticker_fetcher.refresh_ticker_universe(write=True)
+                except Exception as e:
+                    st.session_state["_ticker_refresh_result"] = {"error": str(e)}
+        _res = st.session_state.get("_ticker_refresh_result")
+        if _res:
+            if _res.get("error"):
+                st.error(f"Fetch failed: {_res['error']}")
+            else:
+                m = _res["meta"]
+                st.success(
+                    f"Common: {m['n_common']} · Funds: {m['n_funds']} · "
+                    f"Dropped: {m['n_dropped']}"
+                )
+                for _k, _lbl in (("common", "tickers_common.txt"),
+                                 ("etf", "etfs.txt")):
+                    d = _res[_k]
+                    st.caption(
+                        f"**{_lbl}**: {d['n_old']} → {d['n_new']} "
+                        f"(+{len(d['added'])} / −{len(d['removed'])})"
+                    )
+                    if d["added"]:
+                        st.caption(f"➕ {', '.join(d['added'][:15])}"
+                                   f"{' …' if len(d['added']) > 15 else ''}")
+                    if d["removed"]:
+                        st.caption(f"➖ {', '.join(d['removed'][:15])}"
+                                   f"{' …' if len(d['removed']) > 15 else ''}")
 
     st.markdown("""
 **Indicators**  
@@ -3659,6 +4537,10 @@ F6 P/B ≤ Peer Median
     """)
 
     st.divider()
+    st.markdown("**📧 Daily Newsletter**")
+    _render_newsletter_panel()
+
+    st.divider()
     st.markdown("**🤖 AI Analysis**")
     ai_sidebar_input = st.text_area(
         "Tickers (comma-separated)",
@@ -3697,29 +4579,112 @@ def _refresh_index_dashboard() -> None:
     """
     try:
         now = datetime.now(CST)
+        # Most-recent COMPLETED trading day -- used to detect when the settled
+        # series is behind (Yahoo's newest daily bar still has a null close and
+        # was dropped) so we can fall back to the live quote. Must be a real
+        # completed session, not just "today after 4pm" -- see
+        # last_completed_trading_day (a weekend date would spuriously fire the
+        # fallback and yield a 0% change).
+        from market_calendar import (last_completed_trading_day,
+                                      et_today as _et_today, get_trading_days)
+        _expected_latest = last_completed_trading_day() or _et_today().isoformat()
+
+        def _consecutive_sessions(d1: str, d2: str) -> bool:
+            # True iff d1 and d2 are adjacent NYSE trading days (no session in
+            # between). Guards against a transient Yahoo hole -- e.g. a null
+            # close on Fri that dropna removes, leaving Thu and Mon as the last
+            # two bars, which would make a Thu->Mon move masquerade as a 1-day
+            # change (the SOXL -8.34% bug). ISO date strings sort chronologically.
+            if not d1 or not d2 or d1 >= d2:
+                return False
+            span = get_trading_days(d1, d2)
+            return span == [d1, d2]
+
+        def _recent_window_gapless(present: set[str], as_of: str, n: int) -> bool:
+            # True iff the last `n` NYSE trading days ending at `as_of` are all
+            # present in `present` (the dates actually in the fetched series).
+            # RSI(14) is a Wilder EMA, so a missing recent session would pair
+            # non-adjacent closes and skew the value; requiring a gapless recent
+            # window (self-healed by fetching fresh each refresh) keeps it honest.
+            from datetime import date as _date, timedelta as _td
+            try:
+                start = (_date.fromisoformat(as_of) - _td(days=int(n * 2.2) + 15)).isoformat()
+            except ValueError:
+                return False
+            sessions = get_trading_days(start, as_of)
+            if len(sessions) < n:
+                return False  # not enough history to trust the indicator
+            return all(d in present for d in sessions[-n:])
+
         rows = []
         for ticker in DASHBOARD_TICKERS:
             try:
+                # Always fetch fresh and derive the 1-day change from the two
+                # most recent bars Yahoo itself returns -- never from a stored
+                # prev_close. A persisted prev can silently go stale/gapped and
+                # get "locked in" for the rest of the day; recomputing fresh
+                # every refresh self-heals once Yahoo's data is corrected.
                 data = fetch_and_cache_swing_history(ticker, years=1, force_refresh=True)
-                # Guard against a None/NaN close on the most recent cached day
-                # (a stale or partially-written row) -- an unguarded float()
-                # on that crashes THIS ticker's whole iteration before
-                # rows.append() runs, silently dropping price AND RSI both.
-                # dropna naturally falls back to the last genuinely valid
-                # close/prior-close instead of failing outright.
+                # Drop any None/NaN close (stale or partially-written bar) so
+                # float() below can't crash this ticker's whole iteration.
                 data = data.dropna(subset=["close"])
                 if data.empty or len(data) < 2:
                     _slog(f"[dashboard] Skipped {ticker}: insufficient valid price history")
                     continue
-                close = float(data["close"].iloc[-1])
-                prev_close = float(data["close"].iloc[-2])
-                change_pct = (close / prev_close - 1) * 100 if prev_close else None
+                settled_close = float(data["close"].iloc[-1])
+                settled_prev  = float(data["close"].iloc[-2])
+                settled_date  = data.index[-1].date().isoformat()
+                settled_prev_date = data.index[-2].date().isoformat()
+
+                # RSI is computed from the SETTLED series only (never the live
+                # fallback price), so it is as-of settled_date -- which the UI
+                # flags when it lags the (fallback-advanced) close date. It is
+                # recomputed fresh from the just-downloaded closes each refresh
+                # (no stored RSI reused), and only when the recent window is
+                # gapless -- a dropped session (transient Yahoo null) would pair
+                # non-adjacent closes and skew the value.
                 rsi_14 = None
+                rsi_date = None
                 if ticker == "SOXL":
-                    rsi_val = ta.momentum.RSIIndicator(data["close"], window=14).rsi().iloc[-1]
-                    rsi_14 = float(rsi_val) if not pd.isna(rsi_val) else None
+                    _present = {ix.date().isoformat() for ix in data.index}
+                    if _recent_window_gapless(_present, settled_date, _RSI_GAPLESS_SESSIONS):
+                        rsi_val = ta.momentum.RSIIndicator(data["close"], window=14).rsi().iloc[-1]
+                        rsi_14 = float(rsi_val) if not pd.isna(rsi_val) else None
+                        rsi_date = settled_date if rsi_14 is not None else None
+                    else:
+                        _slog(f"[dashboard] SOXL RSI omitted: recent sessions gapped "
+                              f"near {settled_date}")
+
+                # Fallback: if the settled series is behind the expected latest
+                # trading day, Yahoo's newest daily bar had a null close (see
+                # get_latest_quote_price). Use the live quote as the latest
+                # figure, changed vs the last settled close.
+                if settled_date < _expected_latest:
+                    _live = get_latest_quote_price(ticker)
+                    if _live is not None:
+                        close, prev_close = _live, settled_close
+                        close_date, prev_date = _expected_latest, settled_date
+                    else:
+                        close, prev_close = settled_close, settled_prev
+                        close_date, prev_date = settled_date, settled_prev_date
+                else:
+                    close, prev_close = settled_close, settled_prev
+                    close_date, prev_date = settled_date, settled_prev_date
+
+                # Only report a 1-day change when the two prices are from
+                # consecutive trading sessions. If a session is missing between
+                # them (Yahoo hole), show no delta rather than a misleading
+                # multi-day figure -- the next fresh refresh recovers it.
+                if prev_close and _consecutive_sessions(prev_date, close_date):
+                    change_pct = (close / prev_close - 1) * 100
+                else:
+                    change_pct = None
+                    if prev_close:
+                        _slog(f"[dashboard] {ticker}: non-consecutive sessions "
+                              f"{prev_date} -> {close_date}; change omitted")
                 rows.append({"ticker": ticker, "close": close, "change_pct": change_pct,
-                             "rsi_14": rsi_14, "updated_at": now})
+                             "rsi_14": rsi_14, "close_date": close_date, "rsi_date": rsi_date,
+                             "updated_at": now})
             except Exception as e:
                 _slog(f"[dashboard] Failed to refresh {ticker}: {e}")
         if rows:
@@ -3727,14 +4692,43 @@ def _refresh_index_dashboard() -> None:
             _slog(f"[dashboard] Refreshed {len(rows)}/{len(DASHBOARD_TICKERS)} tickers")
     except Exception as e:
         _slog(f"[dashboard] Refresh failed: {e}")
+    finally:
+        # This is a short-lived thread that touches YF_SESSION (via
+        # fetch_and_cache_swing_history's yf.download) -- without this, its
+        # thread-local curl handle leaks every time a scan is launched (see
+        # yf_session.py's module docstring). Not a crash risk on its own
+        # (Curl.__del__ is neutralized there), but an unbounded number of
+        # scans over a long-running process means an unbounded number of
+        # leaked native handles.
+        close_thread_curl()
 
 
-def _launch_scan(ticker_list: list[str], label: str) -> None:
-    """Start a scan thread for the given ticker list."""
-    global _PROC_SCAN
+def _refresh_fx_rates_bg() -> None:
+    """Refresh USD conversion rates for every non-USD financial_currency
+    currently in use. Runs in its own daemon thread spawned alongside the
+    index dashboard refresh -- isolated so a failure here can never block or
+    break the actual market scan."""
+    try:
+        fx_rates.refresh_fx_rates(log=_slog)
+    except Exception as e:
+        _slog(f"[fx] Refresh failed: {e}")
+    finally:
+        close_thread_curl()  # see the matching note in _refresh_index_dashboard above
+
+
+def _start_scan_thread(ticker_list: list[str], daily_str: str | None, weekly_str: str | None,
+                       fetch_peers: bool, vpn_rotate: bool) -> dict | None:
+    """UI/session-state-free scan launcher. Stops any existing scan, registers
+    the new one in scan_state.PROC_SCAN (process-level, survives reruns), and
+    starts scan-thread. Safe to call from a bare background thread (no
+    Streamlit ScriptRunContext) as well as from the main script -- never
+    touches st.* or st.session_state.
+
+    Returns {"progress","pause_event","stop_event","analysis_dt","thread"},
+    or None if ticker_list was empty.
+    """
     if not ticker_list:
-        st.sidebar.error("No tickers to process. Enter tickers or check tickers.txt.")
-        return
+        return None
 
     # Refresh the index dashboard at scan START (not completion) so it
     # reflects current market conditions right away rather than waiting on
@@ -3743,56 +4737,324 @@ def _launch_scan(ticker_list: list[str], label: str) -> None:
     threading.Thread(target=_refresh_index_dashboard, daemon=True,
                      name="dashboard-refresh").start()
 
-    daily_str   = str(daily_date_input)  if daily_date_input  else None
-    weekly_str  = str(weekly_date_input) if weekly_date_input else None
-    analysis_dt = _now_cst()
-    fetch_peers = st.session_state.get("fetch_peers", True)
-    vpn_rotate  = st.session_state.get("vpn_rotate",  False)
+    # NOTE: FX rates are deliberately NOT refreshed here at scan start.
+    # An earlier version fired a concurrent fx-rates yf.download() thread
+    # right here, and it directly coincided with FX pairs failing
+    # (TypeError NoneType) AND the same-currency tickers' quoteSummary/
+    # timeseries fundamentals coming back empty through all retries --
+    # three yfinance request streams (tech bulk, dashboard, fx) hammering
+    # one shared session at the same instant. The post-scan refresh inside
+    # _scan_entry's finally block is the sole FX refresh point now: it runs
+    # when nothing else is in flight, and it already covers the
+    # new-currency bootstrapping case by definition (it runs after the scan
+    # that discovered the currency).
 
-    # Stop any running scan — both the session-level event and the module-level
-    # event (which may belong to a different session that has since disconnected).
-    with _PROC_SCAN_LOCK:
-        if _PROC_SCAN is not None:
-            _PROC_SCAN["stop_event"].set()
-    if st.session_state.scan_stop_event:
-        st.session_state.scan_stop_event.set()
-    time.sleep(0.2)
+    analysis_dt = _now_cst()
+
+    # Stop any running scan — the module-level event (which may belong to a
+    # different session that has since disconnected, or a headless-launched
+    # scan with no session at all). Just capturing the reference here is
+    # cheap and synchronous; the actual WAIT for it to exit happens inside
+    # the new scan's own thread below (_scan_entry), not here -- this
+    # function runs inline on whatever thread called it, which for the
+    # sidebar button is the MAIN STREAMLIT SCRIPT THREAD. Blocking here
+    # would freeze the entire page (no rendering at all) until the old scan
+    # finishes; deferring the wait into the new background thread keeps this
+    # function fast while still preventing the two scans from running
+    # concurrently -- see the comment in _scan_entry for why that matters.
+    _old_scan = None
+    with _scan_state.PROC_SCAN_LOCK:
+        if _scan_state.PROC_SCAN is not None:
+            _scan_state.PROC_SCAN["stop_event"].set()
+            _old_scan = _scan_state.PROC_SCAN
 
     pause_event = threading.Event()
     stop_event  = threading.Event()
-    progress    = {}
+    # Initialize synchronously with real values so the progress bar renders at
+    # 0% on the very first paint -- the background thread (scan_thread_func)
+    # only populates total/done AFTER waiting for any prior scan to exit, so an
+    # empty {} here left a window (whole duration of a fast few-ticker scan)
+    # where the renderer/fragment saw nothing and drew no bar. Same dict object
+    # is registered in PROC_SCAN and returned as rec["progress"], so the thread
+    # keeps refining it in place.
+    progress    = {"total": len(ticker_list), "done": 0, "current": "Starting…",
+                   "finished": False, "failures": {}}
 
-    # Register at module level BEFORE starting the thread so a reconnect
+    # Register at process level BEFORE starting the thread so a reconnect
     # during the first batch can already adopt this scan.
-    with _PROC_SCAN_LOCK:
-        _PROC_SCAN = {
+    with _scan_state.PROC_SCAN_LOCK:
+        _scan_state.PROC_SCAN = {
             "progress":    progress,
             "pause_event": pause_event,
             "stop_event":  stop_event,
             "analysis_dt": analysis_dt,
+            "thread":      None,  # filled in below once the thread object exists
         }
 
-    st.session_state.scan_pause_event  = pause_event
-    st.session_state.scan_stop_event   = stop_event
-    st.session_state.scan_progress     = progress
-    st.session_state.last_analysis_dt  = analysis_dt
-    st.session_state.last_tickers      = []
-    st.session_state.last_detail_map   = {}
-    st.session_state["last_inds_live"] = {}
-
     def _scan_entry():
+        # Wait for the previous scan's thread to actually exit before doing
+        # any work, so two overlapping launches run strictly sequentially
+        # instead of concurrently. This runs on the NEW scan's own
+        # background thread (not the caller's thread), so it never freezes
+        # the page even if the old scan takes a while to wind down.
+        #
+        # Why this matters: stop_event (set on _old_scan just above) is only
+        # checked once per outer BATCH iteration in scan_thread_func --
+        # fetch_and_store_bulk itself (the bulk yf.download() + per-ticker
+        # processing within a single batch) has no stop awareness at all.
+        # For a single-batch scan (the common case for a small manual
+        # re-run), setting stop_event does NOT interrupt an in-flight
+        # download. Without this join, two overlapping launches (e.g.
+        # Streamlit double-executing a script for one click -- confirmed via
+        # duplicate exec_ids in scan_debug.log for the same click) run two
+        # FULLY INDEPENDENT concurrent yf.download() calls for the same
+        # tickers, each writing to the same DB rows -- wasteful, and the
+        # suspected direct cause of tickers intermittently coming back with
+        # no tech data.
+        if _old_scan is not None:
+            _old_thread = _old_scan.get("thread")
+            if _old_thread is not None and _old_thread.is_alive():
+                _slog("[scan] Waiting for previous scan-thread to exit before starting…")
+                _old_thread.join(timeout=180)
+                if _old_thread.is_alive():
+                    _slog("[scan] Previous scan-thread still alive after 180s wait — proceeding anyway")
+        # Prevent macOS idle sleep for the duration of this scan. Suspected
+        # cause of a scan "starting but pausing" (2026-08-24): while the Mac
+        # is actually asleep, NO Python code runs at all -- not just network
+        # I/O, everything freezes, including the heartbeat and every timer
+        # in this process -- so no in-process timeout can detect or recover
+        # from it. `caffeinate -i` blocks idle sleep (not display sleep) for
+        # exactly as long as this subprocess lives; explicitly terminated in
+        # the finally block below so the Mac is free to sleep again the
+        # instant the scan ends. Silently skipped on non-Mac (caffeinate
+        # missing) or if spawning it fails for any reason -- never blocks
+        # the scan itself.
+        #
+        # Known limitation this does NOT cover: macOS "clamshell sleep"
+        # (lid closed while unplugged, or lid closed with no external
+        # display even on AC power) is enforced by the hardware/firmware
+        # and cannot be blocked by ANY software assertion, caffeinate
+        # included. Keep the lid open (or an external display connected)
+        # for the 4:30pm ET auto-scan window if this recurs.
+        _caffeinate = None
+        try:
+            _caffeinate = subprocess.Popen(
+                ["caffeinate", "-i"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:
+            _slog(f"[scan] caffeinate unavailable, sleep not blocked: {e}")
+
         try:
             scan_thread_func(ticker_list, analysis_dt, daily_str, weekly_str,
                              pause_event, stop_event, progress, fetch_peers, vpn_rotate)
+        except Exception:
+            _slog(f"[scan] scan-thread crashed: {traceback.format_exc()}")
         finally:
+            if _caffeinate is not None:
+                try:
+                    _caffeinate.terminate()
+                except Exception:
+                    pass
             # Always release this thread's curl handle, even if the scan
             # raised — a dead thread's handle aborts the process when GC'd.
             close_thread_curl()
+            # Refresh the stale-ticker banner right after any scan (manual or
+            # scheduled) finishes, instead of waiting for the next hourly
+            # background check -- avoids the banner showing a stale count for
+            # up to an hour right after a scan that actually fixed it.
+            _refresh_stale_count()
+            # Refresh FX rates AGAIN after the scan completes, not just at
+            # scan start (see the call in _start_scan_thread above). The
+            # scan-start refresh only knows about currencies already in the
+            # DB *before* this scan ran -- if this scan is the first time a
+            # ticker in a brand-new currency gets scanned, that currency's
+            # rate wouldn't exist yet, and every $ column for that ticker
+            # would show None instead of a converted value until some LATER
+            # scan happened to refresh rates again. Re-running here closes
+            # that gap: by the time results are actually viewed, any
+            # currency this scan just discovered already has a rate cached.
+            try:
+                fx_rates.refresh_fx_rates(log=_slog)
+            except Exception as e:
+                _slog(f"[fx] Post-scan refresh failed: {e}")
+            # Safety net: scan_thread_func already clears scan_state.PROC_SCAN
+            # on its own happy-path completion (matching stop_event identity
+            # so it never clobbers a newer scan's registration). If it raised
+            # before reaching that point, this ensures PROC_SCAN still gets
+            # cleared -- otherwise it would stay stuck non-None forever,
+            # silently blocking every future scan (manual or scheduled)
+            # behind the "already running" guard. No-op if already cleared.
+            with _scan_state.PROC_SCAN_LOCK:
+                if _scan_state.PROC_SCAN is not None and _scan_state.PROC_SCAN.get("stop_event") is stop_event:
+                    _scan_state.PROC_SCAN = None
 
     t = threading.Thread(target=_scan_entry, daemon=True, name="scan-thread")
-    st.session_state.scan_thread = t
+    # Store the thread object in scan_state.PROC_SCAN (matched by stop_event
+    # identity, same guard used elsewhere) so a LATER overlapping
+    # _start_scan_thread call can join() this one before starting its own
+    # scan, instead of running concurrently with it.
+    with _scan_state.PROC_SCAN_LOCK:
+        if _scan_state.PROC_SCAN is not None and _scan_state.PROC_SCAN.get("stop_event") is stop_event:
+            _scan_state.PROC_SCAN["thread"] = t
     t.start()
+    return {"progress": progress, "pause_event": pause_event, "stop_event": stop_event,
+            "analysis_dt": analysis_dt, "thread": t}
+
+
+def _launch_scan(ticker_list: list[str], label: str) -> None:
+    """Sidebar-button entry point: reads widget/session state, starts the
+    scan via _start_scan_thread, mirrors the result into st.session_state,
+    and renders the sidebar confirmation/error."""
+    daily_str   = str(daily_date_input)  if daily_date_input  else None
+    weekly_str  = str(weekly_date_input) if weekly_date_input else None
+    fetch_peers = st.session_state.get("fetch_peers", True)
+    vpn_rotate  = st.session_state.get("vpn_rotate",  False)
+
+    # Also stop this session's own previously-tracked scan (covers the case
+    # where st.session_state's copy has drifted from scan_state.PROC_SCAN,
+    # e.g. after a reconnect) -- _start_scan_thread only stops via PROC_SCAN.
+    if st.session_state.scan_stop_event:
+        st.session_state.scan_stop_event.set()
+
+    rec = _start_scan_thread(ticker_list, daily_str, weekly_str, fetch_peers, vpn_rotate)
+    if rec is None:
+        st.sidebar.error("No tickers to process. Enter tickers or check tickers.txt.")
+        return
+
+    st.session_state.scan_pause_event  = rec["pause_event"]
+    st.session_state.scan_stop_event   = rec["stop_event"]
+    st.session_state.scan_progress     = rec["progress"]
+    st.session_state.last_analysis_dt  = rec["analysis_dt"]
+    st.session_state.last_tickers      = []
+    st.session_state.last_detail_map   = {}
+    st.session_state["last_inds_live"] = {}
+    st.session_state.scan_thread       = rec["thread"]
     st.sidebar.success(label)
+
+
+def _launch_scan_headless(ticker_list: list[str], label: str,
+                          fetch_peers: bool = True, vpn_rotate: bool = True) -> bool:
+    """Scheduler entry point -- no Streamlit context available, so logs via
+    _slog instead of st.sidebar.*. fetch_peers/vpn_rotate default True since
+    an unattended run has no one watching to react to errors."""
+    rec = _start_scan_thread(ticker_list, None, None, fetch_peers, vpn_rotate)
+    if rec is None:
+        _slog(f"[auto-scan] launch skipped: empty ticker list ({label})")
+        return False
+    _slog(f"[auto-scan] LAUNCHED  {label}  analysis_dt={rec['analysis_dt']}")
+    return True
+
+
+_AUTO_SCAN_POLL_SECS = 300  # 5 min -- trigger is a single afternoon instant, no need for tight polling
+
+
+def _auto_scan_poll() -> None:
+    """Checked every _AUTO_SCAN_POLL_SECS by the auto-scan-scheduler thread.
+    Launches a full scan of any tickers not yet scanned since 4:30pm ET on a
+    trading day, once. Idempotent via storage.get_tickers_run_since (the
+    same mechanism "Run Unseen Today" uses) rather than a separate in-memory
+    "did I fire today" flag -- naturally a no-op once today's scan (whether
+    scheduled or manually started) has completed, and naturally resumes just
+    the remainder if this process restarts mid-afternoon."""
+    prefs = _load_prefs()
+    if not prefs.get("auto_scan_enabled", True):
+        return                                   # toggle off
+
+    with _scan_state.PROC_SCAN_LOCK:
+        if _scan_state.PROC_SCAN is not None:
+            return                                # a scan (scheduled or manual) is already running -- never overlap
+
+    from market_calendar import now_et, get_trading_days
+    _now = now_et()
+    if not get_trading_days(_now.date(), _now.date()):
+        return                                    # weekend/holiday
+    if (_now.hour, _now.minute) < (16, 30):
+        return                                    # not yet 4:30pm ET
+
+    _cutoff = datetime.now(CST).replace(hour=15, minute=30, second=0, microsecond=0)
+    cutoff_str = _cutoff.strftime("%Y-%m-%d %H:%M:%S CST")   # 15:30 CST == 16:30 ET
+    # "Done" = scanned since cutoff OR skipped today (bulk download returned no
+    # data -- delisted or a transient empty batch). Without the skip union, a
+    # ticker that never gets an analysis_runs row would be relaunched every
+    # poll all day, re-hitting Yahoo. Scoped to the auto poll only; manual
+    # Run Unseen/Stale intentionally ignore scan_skip_log.
+    already_done = storage.get_tickers_run_since(cutoff_str)
+    already_done |= storage.get_scan_skip_tickers(datetime.now(CST).date().isoformat())
+    all_tickers  = load_ticker_list()
+    ticker_list  = [t for t in all_tickers if t not in already_done]
+
+    if not ticker_list:
+        _slog(f"[auto-scan] SKIP  already done  {len(already_done)}/{len(all_tickers)} "
+              f"tickers scanned/skipped since {cutoff_str}")
+        _auto_stale_retry(set(all_tickers))
+        return
+
+    label = f"Auto scan 4:30pm ET — {len(ticker_list)} tickers ({len(already_done)} already run)"
+    _launch_scan_headless(ticker_list, label, fetch_peers=True, vpn_rotate=True)
+
+
+_AUTO_STALE_MAX_ATTEMPTS = 3
+_AUTO_STALE_SPACING_SECS = 30 * 60
+
+
+def _auto_stale_retry(universe: set[str]) -> None:
+    """Re-scan tickers the day's scan left a session behind.
+
+    "Done" in _auto_scan_poll means *scanned*, not *got today's bar*. On
+    2026-10-01 Yahoo served 30 Sep as the newest bar for ~1,130 tickers in the
+    second half of the auto scan; they were stored, counted as done, and --
+    because storage.mark_old_tech_finalized() flips any pre-today row to
+    finalized -- invisible to refetch_unfinalized too. Only the manual
+    "Refresh Stale Data" button could repair them.
+
+    Retries only tickers whose newest row is the PREVIOUS session (fresh
+    yesterday, missing today), so delisted names drop out by themselves.
+    Capped at _AUTO_STALE_MAX_ATTEMPTS per session, spaced
+    _AUTO_STALE_SPACING_SECS apart, and run WITHOUT VPN rotation -- the
+    stale batches on 10-01 all ran after rotating to non-US exits.
+    """
+    from market_calendar import last_completed_trading_day, get_trading_days
+    target = last_completed_trading_day()
+    if not target:
+        return
+    st_ = _scan_state.AUTO_STALE
+    if st_["date"] != target:
+        st_.update(date=target, attempts=0, last=0.0)
+    if st_["attempts"] >= _AUTO_STALE_MAX_ATTEMPTS:
+        return
+    if st_["last"] and time.monotonic() - st_["last"] < _AUTO_STALE_SPACING_SECS:
+        return
+
+    t = date.fromisoformat(target)
+    sessions = get_trading_days((t - timedelta(days=10)).isoformat(), target)
+    if len(sessions) < 2:
+        return
+    prev = sessions[-2]
+    behind = sorted(storage.get_tickers_latest_tech_on(prev) & universe)
+    if not behind:
+        return
+
+    st_["attempts"] += 1
+    st_["last"] = time.monotonic()
+    label = (f"Auto stale retry {st_['attempts']}/{_AUTO_STALE_MAX_ATTEMPTS} — "
+             f"{len(behind)} tickers still on {prev}, want {target}")
+    _slog(f"[auto-scan] STALE RETRY  {label}")
+    _launch_scan_headless(behind, label, fetch_peers=False, vpn_rotate=False)
+
+
+def _auto_scan_loop() -> None:
+    while True:
+        time.sleep(_AUTO_SCAN_POLL_SECS)
+        try:
+            _auto_scan_poll()
+        except Exception:
+            _slog(f"[auto-scan] poll failed: {traceback.format_exc()}")
+
+
+if not any(t.name == "auto-scan-scheduler" for t in threading.enumerate()):
+    _slog("[auto-scan] SCHEDULER START")
+    threading.Thread(target=_auto_scan_loop, daemon=True, name="auto-scan-scheduler").start()
 
 
 if run_btn:
@@ -3828,10 +5090,14 @@ if run_unseen_btn:
         _launch_scan(ticker_list, label)
 
 if run_stale_btn:
-    from market_calendar import nyse_close_passed_today as _nyse_closed, get_last_trading_day_before_today, et_today as _et_today
-    _stale_target = _et_today().isoformat() if _nyse_closed() else get_last_trading_day_before_today()
+    from market_calendar import last_completed_trading_day
+    _stale_target = last_completed_trading_day()
     if _stale_target:
-        _stale_tickers = storage.get_tickers_with_stale_tech(_stale_target)
+        # Only the active universe -- tickers dropped from tickers.txt stay
+        # stale forever and would otherwise be re-scanned on every click.
+        _active = set(load_ticker_list())
+        _stale_tickers = [t for t in storage.get_tickers_with_stale_tech(_stale_target)
+                          if t in _active]
         if not _stale_tickers:
             st.sidebar.info("No stale tickers found.")
         else:
@@ -3941,9 +5207,21 @@ def render_scan_tab(tab_id: str) -> None:
     _trig_end_logic_pre   = st.session_state.get(f"{tab_id}_trig_end_logic", "AND")
 
     # ── Fetch rows ────────────────────────────────────────────────────────────
-    filt_rows = get_all_summaries(
-        tickers   = _f_tickers_pre if _f_tickers_pre else None,
-        datetimes = _f_dts_pre     if _f_dts_pre     else None,
+    # Data-version token: latest run_dt (advances on any scan, any process) +
+    # a local edit counter (scan_state.DATA_VERSION, bumped on edits). Filter/
+    # sort reruns keep the same token -> the cached loaders below are hits.
+    _data_ver = f"{get_latest_run_datetime()}::{_scan_state.DATA_VERSION}"
+    # Latest-run-per-ticker fast path: only when the user wants one row per
+    # ticker (_only_latest) and isn't pinning specific historical datetimes.
+    # NOT triggered by _only_latest_close alone -- that's a per-ticker close-
+    # date filter applied over full history, a different semantic. Fetches
+    # ~120x fewer rows (see get_all_summaries).
+    _latest_only = _only_latest_pre and not _f_dts_pre
+    filt_rows = _cx_summaries(
+        _data_ver,
+        _tset(_f_tickers_pre),
+        tuple(_f_dts_pre) if _f_dts_pre else (),
+        _latest_only,
     )
     total_before = len(filt_rows)
 
@@ -3972,8 +5250,8 @@ def render_scan_tab(tab_id: str) -> None:
 
     # ── Fetch fund/tech data ──────────────────────────────────────────────────
     _tickers_pre   = list({r["ticker"] for r in filt_rows})
-    fund_map       = get_all_fundamentals_for_run(_tickers_pre)
-    tech_map       = get_tech_for_tickers(_tickers_pre)
+    fund_map       = _cx_fundamentals(_data_ver, _tset(_tickers_pre))
+    tech_map       = _cx_tech(_data_ver, _tset(_tickers_pre))
 
     if _only_latest_close_pre:
         _close_dates = {t: tc.get("as_of_date", "") for t, tc in tech_map.items() if tc.get("as_of_date")}
@@ -4071,13 +5349,13 @@ def render_scan_tab(tab_id: str) -> None:
     # on them silently excluded everything, no matter how many records
     # actually matched.
     _ph_tickers_all = [r["ticker"] for r in filt_rows]
-    _ph_returns: dict[str, dict] = storage.compute_returns_for_tickers(_ph_tickers_all) if _ph_tickers_all else {}
+    _ph_returns: dict[str, dict] = _cx_returns(_data_ver, _tset(_ph_tickers_all)) if _ph_tickers_all else {}
 
     from datetime import date as _date, timedelta as _td
     _today_str = _date.today().isoformat()
     _cust_s = _cust_start_pre or _date(_date.today().year, 1, 1).isoformat()
     _cust_e = _cust_end_pre or _today_str
-    _cust_returns = storage.get_custom_period_returns(_ph_tickers_all, _cust_s, _cust_e) if _ph_tickers_all else {}
+    _cust_returns = _cx_custom_returns(_data_ver, _tset(_ph_tickers_all), _cust_s, _cust_e) if _ph_tickers_all else {}
     for _t, _cr in _cust_returns.items():
         _ph_returns.setdefault(_t, {}).update(_cr)
 
@@ -4094,7 +5372,7 @@ def render_scan_tab(tab_id: str) -> None:
 
     if col_filter:
         _rows_by_ticker_all = {r["ticker"]: r for r in filt_rows}
-        _earnings_map_cf = get_latest_earnings_for_tickers(_ph_tickers_all) if filt_rows else {}
+        _earnings_map_cf = _cx_earnings(_data_ver, _tset(_ph_tickers_all)) if filt_rows else {}
         _pass = set(apply_col_filter(
             _ph_tickers_all, col_filter, detail_map,
             _rows_by_ticker_all, fund_map, tech_map,
@@ -4105,7 +5383,7 @@ def render_scan_tab(tab_id: str) -> None:
 
     # ── Pre-build value records ───────────────────────────────────────────────
     _rows_by_ticker = {r["ticker"]: r for r in filt_rows}
-    _earnings_map   = get_latest_earnings_for_tickers(list(_rows_by_ticker)) if filt_rows else {}
+    _earnings_map   = _cx_earnings(_data_ver, _tset(_rows_by_ticker)) if filt_rows else {}
     _ph_tickers     = list(_rows_by_ticker.keys())   # post-filter subset of _ph_tickers_all
 
     _pre_val_records: dict[str, dict] = {
@@ -4200,18 +5478,21 @@ def render_scan_tab(tab_id: str) -> None:
         _sort_col = st.session_state.get(_tab_extra_ss(tab_id, "sort_col"), "Score")
         _sorted_tickers = []
 
-    # ── Show sub-indicators | Latest per ticker | Latest close | Row count ─────
-    row8c1, row8c2, row8c3, row8c4 = st.columns(4)
+    # ── Show sub-indicators | Show key columns | Latest per ticker | Latest close | Row count ─
+    row8c1, row8c2, row8c3, row8c4, row8c5 = st.columns(5)
     with row8c1:
         all_show_sub = st.checkbox("Show sub-indicators", value=False,
                                    key=tk["show_sub"])
     with row8c2:
+        all_show_key = st.checkbox("Show key columns", value=True,
+                                   key=_tab_extra_ss(tab_id, "show_key_cols"))
+    with row8c3:
         only_latest = st.checkbox("Latest entry per ticker only", value=False,
                                   key=tk["only_latest"])
-    with row8c3:
+    with row8c4:
         st.checkbox("Latest close date only", value=True,
                     key=tk["only_latest_close"])
-    with row8c4:
+    with row8c5:
         st.caption(f"Showing **{len(filt_rows)}** / {total_before} rows")
 
     st.markdown(
@@ -4232,9 +5513,9 @@ def render_scan_tab(tab_id: str) -> None:
         .stDataEditor [col-id="fundamental -ve"] .ag-group-value {
             white-space: pre-wrap !important;
         }
-        .stDataEditor [col-id="Sector"] { min-width: 160px; max-width: 160px; }
-        .stDataEditor [col-id="Industry"] { min-width: 72px; max-width: 72px; }
-        .stDataEditor [col-id="Mkt Cap ($B)"] { min-width: 72px; max-width: 72px; }
+        .stDataEditor [col-id="Sector"] { min-width: 29px; max-width: 29px; }
+        .stDataEditor [col-id="Industry"] { min-width: 11px; max-width: 11px; }
+        .stDataEditor [col-id="Mkt Cap ($B)"] { min-width: 25px; max-width: 25px; }
         </style>""",
         unsafe_allow_html=True,
     )
@@ -4253,8 +5534,32 @@ def render_scan_tab(tab_id: str) -> None:
 
     _emoji_base = ["#"] + _emoji_ind_cols + ["Score"]
     _emoji_placed = set(_emoji_base)
+    # "Show key columns" (checkbox, default on): a fixed curated set placed
+    # immediately after Score, in this exact order, BEFORE any active filter
+    # cols. Deduped via _emoji_placed, so a filter col that is also a key col
+    # stays in this group and is NOT injected again below (no duplicate); the
+    # filter-col loop that follows therefore lands remaining filter cols to the
+    # right of this group (i.e. right of EV/EBITDA).
+    _key_emoji_cols = [
+        "PEG Ratio", "Institutions%", "Short % Float (Y)", "Ins Net %",
+        "Earns 1D Px%", "Earns 1D Vol%", "Earns 5D Px%", "Earns 5D Vol%",
+        "Up Streak Days", "From 52W High%", "ATR%", "Avg $Vol 20D / Mkt Cap%",
+        "Q Revenue ($B)", "Q EBITDA ($B)", "Q Net Income ($B)",
+        "EV/Revenue", "EV/EBITDA",
+    ]
+    if all_show_key:
+        for _kc in _key_emoji_cols:
+            if _kc not in _emoji_placed:
+                if _kc not in all_df_disp.columns:
+                    _kc_vals = {t: _pre_val_records.get(t, {}).get(_kc) for t in all_df_disp.index}
+                    all_df_disp = all_df_disp.copy()
+                    all_df_disp[_kc] = all_df_disp.index.map(_kc_vals)
+                # Read-only (computed value); "small" preset ≈ half default width.
+                all_col_cfg.setdefault(_kc, st.column_config.Column(_kc, width="small", disabled=True))
+                _emoji_base.append(_kc)
+                _emoji_placed.add(_kc)
     # Auto-inject active column filter cols then sort col immediately after Score
-    _active_filt_cols = list(st.session_state.get(f"col_filt_cols_{tab_id}", []))
+    _active_filt_cols = _active_filter_columns(tab_id)
     for _fc in _active_filt_cols:
         if _fc not in _emoji_placed:
             if _fc not in all_df_disp.columns:
@@ -4312,8 +5617,20 @@ def render_scan_tab(tab_id: str) -> None:
                 _nc, format=_nfmt, width="small", disabled=True
             )
 
+    # Active column-filter cols default to the narrow ("small") preset --
+    # roughly half the default column width -- so the injected filter columns
+    # stay compact. Only cols without an existing typed config are touched, so
+    # indicators / Source / Status / Mkt Cap keep their own width & behavior;
+    # bare value cols (e.g. RSI, returns) that otherwise render auto-wide get
+    # narrowed and marked read-only (they are computed values, not editable).
+    for _fc in _active_filt_cols:
+        if _fc in all_df_disp.columns and _fc not in all_col_cfg:
+            all_col_cfg[_fc] = st.column_config.Column(
+                _fc, width="small", disabled=True
+            )
+
     _emoji_fixed_right = [
-        "Source", "Status", "Comments",
+        "Status", "Source", "Comments",
         "technical +ve", "fundamental +ve", "technical -ve", "fundamental -ve",
         "Company Summary", "Revenue Composition",
         "Company Name", "Company Description",
@@ -4461,6 +5778,387 @@ def _add_scan_tab() -> None:
     _copy_tab_settings("history", new_id)
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# ETF Screen tab
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Per-tab background-fetch state. Lives in scan_state (NOT here): app.py's
+# module globals reset on every rerun, and _start_etf_fetch calls st.rerun()
+# right after starting the thread, so a dict here was always empty by the time
+# anything read it. See scan_state.ETF_FETCH.
+_ETF_FETCH_STATE = _scan_state.ETF_FETCH
+
+
+def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
+    import etf_fetcher
+    stop = threading.Event()
+    log_lines: list[str] = []
+
+    def _log(msg: str) -> None:
+        # Unbounded would mean ~6k lines for a full-universe run with errors;
+        # the file log (scan_debug.log) keeps everything, this is just the pane.
+        log_lines.append(str(msg))
+        if len(log_lines) > 500:
+            del log_lines[:-500]
+
+    def _progress(done: int, total: int, info: dict | None = None) -> None:
+        _st = _ETF_FETCH_STATE.get(tab_id)
+        if _st is None:
+            return
+        _st["done"] = done
+        _st["total"] = total
+        if info:
+            _st.update(info)          # ok / failed / profile_failed / ticker /
+                                      # elapsed / eta -- see fetch_and_store_etfs
+
+    def _run() -> None:
+        try:
+            res = etf_fetcher.fetch_and_store_etfs(
+                tickers, log=_log, stop_event=stop, progress=_progress)
+            _ETF_FETCH_STATE[tab_id]["result"] = res
+        except Exception as e:                       # never let the thread die silently
+            _ETF_FETCH_STATE[tab_id]["result"] = {"error": str(e)}
+            _log(f"ERROR: {e}")
+            _log(traceback.format_exc())
+            _slog(f"[etf] fetch thread died: {traceback.format_exc()}")
+
+    th = threading.Thread(target=_run, name=f"etf-fetch-{tab_id}", daemon=True)
+    _ETF_FETCH_STATE[tab_id] = {"thread": th, "stop": stop, "log": log_lines,
+                                "result": None, "n": len(tickers),
+                                "done": 0, "total": len(tickers),
+                                "ok": 0, "failed": 0, "profile_failed": 0,
+                                "ticker": "", "elapsed": 0.0, "eta": 0.0,
+                                "started": time.time()}
+    _slog(f"[etf] FETCH START {len(tickers)} tickers (tab {tab_id})")
+    th.start()
+
+
+def _etf_render_error_groups(errors: dict[str, str], limit: int = 8) -> None:
+    """Show failures grouped by message, not one line per ticker.
+
+    A rate-limited run produces the SAME message for hundreds of tickers; the
+    per-ticker listing was 50 identical lines of "429 Too Many Requests", which
+    buries the one message that is actually different and tells you nothing
+    about how widespread each cause is."""
+    groups: dict[str, list[str]] = {}
+    for tkr, msg in errors.items():
+        groups.setdefault(str(msg)[:200], []).append(tkr)
+    for msg, tks in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:limit]:
+        shown = ", ".join(tks[:12]) + (f" … +{len(tks) - 12}" if len(tks) > 12 else "")
+        st.caption(f"**{len(tks)}×** {msg}  \n  ↳ {shown}")
+    if len(groups) > limit:
+        st.caption(f"… and {len(groups) - limit} other error type(s) — "
+                   f"see `{_LOG_PATH.name}`.")
+
+
+def _etf_fmt_secs(secs: float) -> str:
+    secs = int(max(0, secs or 0))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m{secs % 60:02d}s"
+    return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+
+
+@st.fragment(run_every=2)
+def _render_etf_fetch_progress(tab_id: str) -> None:
+    """Live progress for a running/finished ETF fetch (auto-refresh 2 s).
+
+    Rendered OUTSIDE the "Fetch / refresh" expander on purpose. It used to live
+    inside it, which meant you saw nothing at all after clicking Fetch: the
+    button calls st.rerun(), the rerun re-renders the expander with its
+    hard-coded expanded=False, and the whole panel -- bar, counters and log --
+    was collapsed out of sight while the thread ran.
+    """
+    state = _ETF_FETCH_STATE.get(tab_id)
+    if not state:
+        return
+    running = state["thread"].is_alive()
+    # run_every reruns only THIS fragment, so when the thread finishes the rest
+    # of the page keeps the state it had while the fetch was in flight: the
+    # table still shows pre-fetch records and the Fetch button stays disabled.
+    # Promote the completion to one full-app rerun, guarded by a flag so it
+    # happens exactly once and cannot loop.
+    if not running and not state.get("_finish_announced"):
+        state["_finish_announced"] = True
+        st.rerun(scope="app")
+    total = state.get("total") or state.get("n") or 0
+    done  = state.get("done", 0)
+    ok    = state.get("ok", 0)
+    failed = state.get("failed", 0)
+    pf    = state.get("profile_failed", 0)
+    r     = state.get("result")
+
+    with st.container(border=True):
+        if running:
+            frac = (done / total) if total else 0.0
+            # Wall clock, not the worker's counter: until the first ticker
+            # finishes, `elapsed` is still 0 and a slow first batch would look
+            # like a dead thread -- the exact doubt this panel exists to settle.
+            wall = time.time() - state.get("started", time.time())
+            eta = state.get("eta") or 0.0
+            head = f"⏳ Fetching ETFs… **{done:,}/{total:,}**"
+            if total:
+                head += f" ({frac * 100:.1f}%)"
+            head += f" · {_etf_fmt_secs(wall)} elapsed"
+            if done and eta:
+                head += f" · ~{_etf_fmt_secs(eta)} left"
+            st.progress(frac, text=head)
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Stored", f"{ok:,}")
+            m2.metric("Failed", f"{failed:,}")
+            m3.metric("No profile", f"{pf:,}")
+            m4.metric("Current", state.get("ticker") or "—")
+            if done == 0:
+                st.caption("Downloading the SPY benchmark and the first batch of "
+                           "100 — the bar stays at 0 until the first batch lands.")
+        elif r is None:
+            # Thread gone but no result recorded: it died before the try block
+            # (or was killed with the process). Say so instead of showing nothing.
+            st.warning("Fetch thread is no longer running and recorded no result. "
+                       "Check the log below / scan_debug.log.")
+        elif r.get("error"):
+            st.error(f"Fetch failed: {r['error']}")
+        else:
+            _pf = r.get("profile_failed", 0)
+            st.success(f"Done: {r.get('ok', 0):,} stored, {r.get('failed', 0):,} failed"
+                       + (f", {_pf:,} without a fund profile" if _pf else "")
+                       + f" · {_etf_fmt_secs(time.time() - state.get('started', time.time()))} total")
+            if r.get("errors"):
+                with st.expander(f"{len(r['errors'])} failed"):
+                    _etf_render_error_groups(r["errors"])
+            if _pf:
+                # Technicals stored, fund columns blank -- usually Yahoo
+                # rate-limiting the per-ticker .info calls. Re-fetching just
+                # these tickers fills them in.
+                with st.expander(f"{_pf} tickers missing fund profile "
+                                 "(Category/Expense/Yield/AUM blank)"):
+                    st.caption("Paste into the Tickers box above and re-fetch "
+                               "just these:")
+                    st.code(", ".join(r.get("profile_errors", {}).keys()))
+                    _etf_render_error_groups(r.get("profile_errors", {}))
+
+        # ── Log ───────────────────────────────────────────────────────────────
+        _log = state.get("log") or []
+        if _log:
+            st.caption(f"Latest: `{_log[-1].strip()}`")
+            with st.expander(f"📜 Fetch log ({len(_log)} lines)", expanded=running):
+                # newest first so a long run doesn't need scrolling
+                st.code("\n".join(reversed(_log[-200:])), language="text")
+        st.caption("Full history (survives a restart): "
+                   f"`{_LOG_PATH.name}` — "
+                   f"`grep -F '[etf]' {_LOG_PATH.name} | tail -40`")
+
+
+def render_etf_tab(tab_id: str) -> None:
+    st.caption(
+        "Fetch ETF price + fund data from Yahoo, derive the same technical "
+        "indicators as the stock screener plus SPY relative-strength, and rank "
+        "by a composite **Trend Score** (0–100). Universe list: **etfs.txt** "
+        "(refresh it from the sidebar '🔄 Ticker universe')."
+    )
+
+    # ── Fetch controls ────────────────────────────────────────────────────────
+    _etf_universe = load_etf_list()
+    state = _ETF_FETCH_STATE.get(tab_id)
+    running = bool(state and state["thread"].is_alive())
+    # Stays open while a fetch runs so the controls (Stop) remain reachable;
+    # the progress panel itself is rendered below, never inside the expander.
+    with st.expander("⏬ Fetch / refresh ETF data", expanded=running):
+        _tk_raw = st.text_input(
+            "Tickers (comma/space separated) — leave blank to fetch the whole "
+            f"etfs.txt universe ({len(_etf_universe)} ETFs)",
+            key=f"etf_fetch_tickers_{tab_id}", placeholder="QQQ, SOXL, VOO, ARKK",
+        )
+        fc1, fc2, fc3 = st.columns([1, 1, 3])
+        with fc1:
+            if st.button("Fetch", key=f"etf_fetch_btn_{tab_id}", disabled=running,
+                         type="primary"):
+                _tks = [t.strip().upper() for t in
+                        (_tk_raw or "").replace(",", " ").split() if t.strip()]
+                if not _tks:
+                    _tks = _etf_universe
+                if _tks:
+                    _start_etf_fetch(tab_id, _tks)
+                    st.rerun()
+                else:
+                    st.warning("No tickers to fetch (etfs.txt is empty).")
+        with fc2:
+            if running and st.button("Stop", key=f"etf_stop_{tab_id}"):
+                state["stop"].set()
+        with fc3:
+            if running and st.button("↻ Refresh status", key=f"etf_refresh_{tab_id}"):
+                st.rerun()
+        if running:
+            st.caption(f"A fetch of {state.get('total') or state.get('n', 0):,} "
+                       "tickers is running — progress is below.")
+
+    # Progress panel: outside the expander, and BEFORE the "no data yet" return
+    # below, so the first-ever fetch (which has nothing to screen) still shows it.
+    if state:
+        _render_etf_fetch_progress(tab_id)
+
+    # ── Load stored ETF data ──────────────────────────────────────────────────
+    etf_tickers = storage.get_etf_tickers()
+    if not etf_tickers:
+        st.info("No ETF data stored yet. Use **Fetch / refresh ETF data** above "
+                "to populate the screen.")
+        return
+    tech_map = storage.get_tech_for_tickers(etf_tickers)
+    prof_map = storage.get_all_etf_profiles(etf_tickers)
+
+    # ── Custom period range → Cust Px%/Vol%/Avg columns (from price_history) ───
+    from datetime import date as _date
+    cp1, cp2 = st.columns(2)
+    with cp1:
+        _etf_cust_start = st.date_input(
+            "Custom Period Start (blank = Jan 1 this year)", value=None,
+            format="DD/MM/YYYY", key=f"etf_cust_start_{tab_id}")
+    with cp2:
+        _etf_cust_end = st.date_input(
+            "Custom Period End (blank = today)", value=None,
+            format="DD/MM/YYYY", key=f"etf_cust_end_{tab_id}")
+    _cust_s = (_etf_cust_start.isoformat() if _etf_cust_start
+               else _date(_date.today().year, 1, 1).isoformat())
+    _cust_e = (_etf_cust_end.isoformat() if _etf_cust_end
+               else _date.today().isoformat())
+    # Direct (uncached) read — matches the tab's fresh tech_map/prof_map reads
+    # and stays correct after an ETF fetch (which doesn't bump DATA_VERSION).
+    _etf_cust_returns = storage.get_custom_period_returns(
+        etf_tickers, _cust_s, _cust_e)
+
+    records = {t: _build_etf_record(t, tech_map.get(t, {}), prof_map.get(t, {}),
+                                    _etf_cust_returns.get(t))
+               for t in etf_tickers}
+
+    # Seed preset ETF filter groups on first use (respects later user deletion:
+    # only seeds when the namespace key is entirely absent).
+    _prefs = _load_prefs()
+    if "etf_filter_groups" not in _prefs:
+        _prefs["etf_filter_groups"] = {k: copy.deepcopy(v)
+                                       for k, v in _ETF_PRESET_GROUPS.items()}
+        _save_prefs(_prefs)
+
+    # ── Filters: generic column-value filter + saved groups (ETF namespace);
+    #    no stock T1–F6 indicator section. ─────────────────────────────────────
+    _, col_filter = render_indicator_filter(
+        tab_id,
+        filterable_cols=ETF_FILTERABLE_COLS,
+        numeric_cols=ETF_NUMERIC_FILTER_COLS,
+        show_indicator_filter=False,
+        show_filter_groups=True,
+        groups_key="etf_filter_groups",
+        default_key="etf_filter_default",
+    )
+    if col_filter:
+        kept = [t for t, rec in records.items()
+                if all(_col_filter_passes(rec, c, s) for c, s in col_filter)]
+    else:
+        kept = list(records.keys())
+
+    # ── Sort + column-group controls ──────────────────────────────────────────
+    sc1, sc2, sc3 = st.columns([2, 1, 3])
+    with sc1:
+        sort_col = st.selectbox(
+            "Sort by", ETF_FILTERABLE_COLS,
+            index=ETF_FILTERABLE_COLS.index("Trend Score"),
+            key=f"etf_sort_col_{tab_id}",
+        )
+    with sc2:
+        sort_desc = st.radio("Order", ["Desc", "Asc"], horizontal=True,
+                             key=f"etf_sort_dir_{tab_id}") == "Desc"
+    with sc3:
+        shown_groups = st.multiselect(
+            "Column groups", list(ETF_VALUE_COL_GROUPS.keys()),
+            default=list(ETF_VALUE_COL_GROUPS.keys()),
+            key=f"etf_groups_{tab_id}",
+        )
+
+    # Latest close date only: hide ETFs not refreshed on the most recent close
+    # date across the fetched universe (mixed-freshness guard; no duplicate rows
+    # exist because tech_indicators is one-row-per-(ticker,date) and the table
+    # already shows each ticker's latest row).
+    latest_only = st.checkbox(
+        "Latest close date only", value=True, key=f"etf_latest_close_{tab_id}",
+        help="Show only ETFs whose latest stored close date equals the most "
+             "recent close date across all fetched ETFs.",
+    )
+    if latest_only and kept:
+        _max_asof = max(
+            (tech_map[t].get("as_of_date") for t in etf_tickers
+             if tech_map.get(t, {}).get("as_of_date") is not None),
+            default=None)
+        if _max_asof is not None:
+            kept = [t for t in kept
+                    if tech_map.get(t, {}).get("as_of_date") == _max_asof]
+
+    # numeric-aware sort with None always last (regardless of direction)
+    _numeric_sort = sort_col not in _ETF_TEXT_COLS and sort_col not in _ETF_BOOL_COLS
+    if _numeric_sort:
+        kept.sort(key=lambda t: (records[t].get(sort_col) is None,
+                                 records[t].get(sort_col) if records[t].get(sort_col) is not None else 0),
+                  reverse=sort_desc)
+        # None must stay last regardless of reverse -> re-append
+        _none = [t for t in kept if records[t].get(sort_col) is None]
+        _val  = [t for t in kept if records[t].get(sort_col) is not None]
+        kept = _val + _none
+    else:
+        kept.sort(key=lambda t: (records[t].get(sort_col) is None,
+                                 str(records[t].get(sort_col) or "")), reverse=sort_desc)
+
+    # ── Build display DataFrame ───────────────────────────────────────────────
+    display_cols = ["Ticker"]
+    for g in ETF_VALUE_COL_GROUPS:
+        if g in shown_groups:
+            for c in ETF_VALUE_COL_GROUPS[g]:
+                if c != "Ticker" and c not in display_cols:
+                    display_cols.append(c)
+    df = pd.DataFrame([records[t] for t in kept], columns=display_cols)
+    df.insert(0, "#", range(1, len(df) + 1))
+    st.caption(f"Showing **{len(df)}** / {len(etf_tickers)} ETFs"
+               + (f" (filtered from {len(etf_tickers)})" if col_filter else ""))
+    st.dataframe(df, hide_index=True, width="stretch",
+                 height=min(700, 40 + 35 * min(len(df), 18)))
+
+    # ── Detail drill-down (top holdings + sector weights) ─────────────────────
+    with st.expander("🔎 ETF detail (holdings + sector weights)"):
+        pick = st.selectbox("ETF", kept, key=f"etf_detail_pick_{tab_id}")
+        if pick:
+            p = prof_map.get(pick, {})
+            st.markdown(f"**{p.get('long_name') or pick}** — "
+                        f"{p.get('category') or 'N/A'} · {p.get('fund_family') or 'N/A'}")
+            if p.get("description"):
+                st.caption(p["description"])
+            dc1, dc2 = st.columns(2)
+            with dc1:
+                st.markdown("**Top holdings**")
+                try:
+                    hold = json.loads(p.get("top_holdings_json") or "[]")
+                except Exception:
+                    hold = []
+                if hold:
+                    hdf = pd.DataFrame(hold)
+                    if "pct" in hdf.columns:
+                        hdf["pct"] = (hdf["pct"] * 100).round(2)
+                    st.dataframe(hdf, hide_index=True, width="stretch")
+                else:
+                    st.caption("No holdings data.")
+            with dc2:
+                st.markdown("**Sector weights**")
+                try:
+                    sw = json.loads(p.get("sector_weightings_json") or "{}")
+                except Exception:
+                    sw = {}
+                if sw:
+                    swdf = pd.DataFrame(
+                        [{"Sector": k.replace("_", " ").title(),
+                          "Weight %": round((v or 0) * 100, 2)} for k, v in sw.items()]
+                    ).sort_values("Weight %", ascending=False)
+                    st.dataframe(swdf, hide_index=True, width="stretch")
+                else:
+                    st.caption("No sector data.")
+
+
 # ── Dynamic tabs ──────────────────────────────────────────────────────────────
 _scan_tabs_list = _get_scan_tabs()
 
@@ -4474,15 +6172,18 @@ with _plus_col_r:
         st.rerun()
 
 _all_tab_labels = [f"📊 {t['name']}" for t in _scan_tabs_list] + [
+    "🧺 ETF Screen",
     "🤖 AI Analysis", "📡 Event Scanner", "🔀 Swing Cycle Analysis",
-    "🧪 Strategy Backtester", "📖 Column Reference",
+    "🧪 Strategy Backtester", "📤 Export Data", "📖 Column Reference",
 ]
 _all_tab_widgets = st.tabs(_all_tab_labels)
-_scan_tab_widgets = _all_tab_widgets[:-5]
-tab_ai       = _all_tab_widgets[-5]
-tab_event    = _all_tab_widgets[-4]
-tab_swing    = _all_tab_widgets[-3]
-tab_backtest = _all_tab_widgets[-2]
+_scan_tab_widgets = _all_tab_widgets[:-7]
+tab_etf      = _all_tab_widgets[-7]
+tab_ai       = _all_tab_widgets[-6]
+tab_event    = _all_tab_widgets[-5]
+tab_swing    = _all_tab_widgets[-4]
+tab_backtest = _all_tab_widgets[-3]
+tab_export   = _all_tab_widgets[-2]
 tab_ref      = _all_tab_widgets[-1]
 
 
@@ -4494,6 +6195,14 @@ for _scan_tab_widget, _scan_tab_cfg in zip(_scan_tab_widgets, _scan_tabs_list):
     with _scan_tab_widget:
         st.markdown(f"### 📊 {_scan_tab_cfg['name']}")
         render_scan_tab(_scan_tab_cfg["id"])
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ETF Screen
+# ══════════════════════════════════════════════════════════════════════════════
+
+with tab_etf:
+    st.markdown("### 🧺 ETF Screen")
+    render_etf_tab("etf")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 2: AI Analysis
@@ -5327,6 +7036,135 @@ with tab_backtest:
 
     if "bt_result" in st.session_state:
         _bt_render_result(st.session_state["bt_result"])
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TAB: Export Data
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _build_export_files(tickers: list[str], start: str | None, end: str | None,
+                        want_ohlcv: bool, want_ind: bool, want_fund: bool,
+                        fmt: str, progress_cb=None) -> list[tuple[str, bytes]]:
+    """Return [(filename, bytes), ...]. Time-series (OHLCV, indicators) and
+    non-time-series (fundamentals snapshot, earnings history) each go to their
+    OWN file; filenames encode ticker + data-type + the actual date range of
+    the data returned. fmt is "CSV" or "JSON".
+
+    Indicators are computed ON DEMAND from price_history for the full requested
+    range (tech_indicators only holds rows since scanning began) -- the slow
+    step, so progress_cb(frac, label) is reported through it."""
+    ext = "csv" if fmt == "CSV" else "json"
+
+    def _bytes(df: pd.DataFrame) -> bytes:
+        if fmt == "CSV":
+            return df.to_csv(index=False).encode("utf-8")
+        return df.to_json(orient="records", indent=2, date_format="iso").encode("utf-8")
+
+    def _rng(rows: list[dict], key: str) -> str:
+        ds = sorted(str(r[key]) for r in rows if r.get(key))
+        return f"{ds[0]}_{ds[-1]}" if ds else f"{start or 'earliest'}_{end or 'latest'}"
+
+    files: list[tuple[str, bytes]] = []
+    n = len(tickers)
+    for i, t in enumerate(tickers):
+        if want_ohlcv:
+            rows = storage.get_price_history_ohlcv_range(t, start, end)
+            if rows:
+                files.append((f"{t}_ohlcv_{_rng(rows,'date')}.{ext}", _bytes(pd.DataFrame(rows))))
+        if want_ind:
+            def _sub(done, total, _t=t, _i=i):
+                if progress_cb:
+                    progress_cb((_i + done / max(total, 1)) / n, f"{_t}: indicators {done:,}/{total:,} days")
+            rows = _tf_compute_ind_history(t, start, end, progress=_sub)
+            if rows:
+                files.append((f"{t}_indicators_{_rng(rows,'as_of_date')}.{ext}", _bytes(pd.DataFrame(rows))))
+        if want_fund:
+            fund = storage.get_latest_fundamental(t)
+            if fund:
+                fund = {k: v for k, v in fund.items() if k != "raw_info_json"}  # drop bulky blob
+                _fd = str(fund.get("fetch_date") or "latest")
+                files.append((f"{t}_fundamentals_{_fd}.{ext}", _bytes(pd.DataFrame([fund]))))
+            earn = storage.get_earnings_range(t, start, end)
+            if earn:
+                files.append((f"{t}_earnings_{_rng(earn,'earnings_date')}.{ext}", _bytes(pd.DataFrame(earn))))
+        if progress_cb:
+            progress_cb((i + 1) / n, f"{t}: done")
+    return files
+
+
+with tab_export:
+    st.markdown("### 📤 Export Data")
+    st.caption("Export raw OHLCV, computed indicators, latest fundamentals and earnings "
+               "history for one or more tickers as CSV or JSON. Time-series and "
+               "fundamental data go to separate files; multiple files download as a .zip.")
+
+    _ex_tk_raw = st.text_input("Tickers (comma or space separated)",
+                               key="export_tickers", placeholder="e.g. AAPL, MSFT NVDA")
+    _exc1, _exc2 = st.columns(2)
+    with _exc1:
+        _ex_start = st.date_input("Start date (blank = earliest)", value=None,
+                                  key="export_start", format="YYYY-MM-DD")
+    with _exc2:
+        _ex_end = st.date_input("End date (blank = latest)", value=None,
+                                key="export_end", format="YYYY-MM-DD")
+
+    st.write("**Data to include:**")
+    _exd1, _exd2, _exd3 = st.columns(3)
+    with _exd1:
+        _ex_ohlcv = st.checkbox("OHLCV (raw price/volume)", value=True, key="export_ohlcv")
+    with _exd2:
+        _ex_ind = st.checkbox("Indicators (computed)", value=True, key="export_ind")
+    with _exd3:
+        _ex_fund = st.checkbox("Fundamentals + earnings", value=True, key="export_fund")
+
+    _ex_fmt = st.radio("File format", ["CSV", "JSON"], horizontal=True, key="export_fmt")
+
+    if st.button("Prepare export", type="primary", key="export_prepare"):
+        _tickers = [x.upper() for x in (_ex_tk_raw or "").replace(",", " ").split() if x.strip()]
+        _s = _ex_start.isoformat() if _ex_start else None
+        _e = _ex_end.isoformat() if _ex_end else None
+        if not _tickers:
+            st.warning("Enter at least one ticker.")
+            st.session_state.pop("_export_ready", None)
+        elif not (_ex_ohlcv or _ex_ind or _ex_fund):
+            st.warning("Select at least one data type.")
+            st.session_state.pop("_export_ready", None)
+        else:
+            _ex_prog = st.progress(0.0, text="Preparing export…")
+            def _ex_pcb(frac, label):
+                _ex_prog.progress(min(max(frac, 0.0), 1.0), text=label)
+            if _ex_ind:
+                st.caption("Indicators are computed on demand from full price history — "
+                           "this can take a while for long ranges / many tickers.")
+            _files = _build_export_files(_tickers, _s, _e, _ex_ohlcv, _ex_ind, _ex_fund,
+                                         _ex_fmt, progress_cb=_ex_pcb)
+            _ex_prog.empty()
+            if not _files:
+                st.warning("No matching data found for those tickers / date range.")
+                st.session_state.pop("_export_ready", None)
+            elif len(_files) == 1:
+                st.session_state["_export_ready"] = {
+                    "name": _files[0][0], "data": _files[0][1],
+                    "mime": "text/csv" if _ex_fmt == "CSV" else "application/json",
+                }
+            else:
+                import io, zipfile
+                _buf = io.BytesIO()
+                with zipfile.ZipFile(_buf, "w", zipfile.ZIP_DEFLATED) as _z:
+                    for _name, _data in _files:
+                        _z.writestr(_name, _data)
+                _tag = "-".join(_tickers[:4]) + ("" if len(_tickers) <= 4 else f"-plus{len(_tickers)-4}")
+                st.session_state["_export_ready"] = {
+                    "name": f"export_{_tag}_{_s or 'earliest'}_{_e or 'latest'}.zip",
+                    "data": _buf.getvalue(), "mime": "application/zip",
+                }
+
+    _ex_ready = st.session_state.get("_export_ready")
+    if _ex_ready:
+        st.download_button(f"⬇ Download {_ex_ready['name']}",
+                           data=_ex_ready["data"], file_name=_ex_ready["name"],
+                           mime=_ex_ready["mime"], key="export_download")
+        st.caption(f"Prepared **{_ex_ready['name']}** — {len(_ex_ready['data'])/1024:.1f} KB")
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB: Column Reference

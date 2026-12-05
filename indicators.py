@@ -339,9 +339,15 @@ def evaluate_all(ticker: str, tech: dict, fund: dict, peer_data: dict) -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def score_indicators(indicators: dict) -> float:
-    """
-    Returns a score 0..10 for ranking scan results.
-    PASS=1, PARTIAL=0.5, FAIL/NA=0.
+    """DEAD CODE -- kept only so nothing importing it breaks. Do not use.
+
+    This 0-10 formula has never been what the tool ranks by; it has no callers
+    (verified Oct 2026) and CLAUDE.md documented it as the scan score by
+    mistake. The real score is scoring.compute_score(), a 0-100 composite over
+    the analysis_runs sub-indicator columns, shared by the UI and the daily scan
+    email. Reviving this one would make them disagree.
+
+    Returns a score 0..10. PASS=1, PARTIAL=0.5, FAIL/NA=0.
     """
     score = 0.0
     for ind in indicators.values():

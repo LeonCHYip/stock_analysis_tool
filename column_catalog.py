@@ -112,10 +112,10 @@ COLUMNS = [
 
     # ── Quarterly (F1/F3) ─────────────────────────────────────────────────────
     _c("Q EPS",      "Quarterly (F1/F3)", _TS, _SC, "raw",      "quarterlyBasicEPS",              "float",  "Latest quarterly GAAP EPS per share (F1.2)"),
-    _c("Q EPS YoY%", "Quarterly (F1/F3)", _TS, _SC, "computed", "quarterlyBasicEPS",              "float%", "Q EPS YoY % vs same quarter prior year (F3.2)"),
+    _c("Q EPS YoY%", "Quarterly (F1/F3)", _QS, _SC, "computed", "financialData.earningsGrowth", "float%", "Latest-quarter EPS YoY % from Yahoo financialData.earningsGrowth (F3.2); Finviz-actual-vs-prior-year-timeseries fallback only when Yahoo lacks the latest quarter"),
     _c("Q End Date", "Quarterly (F1/F3)", _QS, _SC, "raw",      "incomeStatementHistoryQuarterly","date",   "End date of the latest reported quarter"),
     _c("Q Rev",      "Quarterly (F1/F3)", _TS, _SC, "raw",      "quarterlyTotalRevenue",          "float",  "Latest quarterly total revenue $ (F1.1)"),
-    _c("Q Rev YoY%", "Quarterly (F1/F3)", _TS, _SC, "computed", "quarterlyTotalRevenue",          "float%", "Q revenue YoY % vs same quarter prior year (F3.1)"),
+    _c("Q Rev YoY%", "Quarterly (F1/F3)", _QS, _SC, "computed", "financialData.revenueGrowth", "float%", "Latest-quarter revenue YoY % from Yahoo financialData.revenueGrowth (F3.1); Finviz-actual-vs-prior-year-timeseries fallback only when Yahoo lacks the latest quarter"),
 
     # ── Annual (F2/F4) ────────────────────────────────────────────────────────
     _c("A EPS",      "Annual (F2/F4)", _TS, _SC, "raw",      "annualBasicEPS",     "float",  "Latest annual GAAP EPS per share (F2.2)"),
@@ -133,6 +133,7 @@ COLUMNS = [
     # ── Fundamentals ──────────────────────────────────────────────────────────
     _c("Company Description","Fundamentals", _QS, _SC, "raw", "longBusinessSummary", "str",   "Long business description"),
     _c("Company Name",       "Fundamentals", _QS, _SC, "raw", "longName",            "str",   "Full company name"),
+    _c("Financial Currency", "Fundamentals", _QS, _SC, "raw", "financialData.financialCurrency", "str", "Currency the company's financial statements are reported in (e.g. USD, CNY, EUR). All $B/$ income-statement, cash-flow, and balance-sheet columns are converted to USD from this currency using the current FX rate (see fx_rates.py) if not already USD"),
     _c("Industry",           "Fundamentals", _QS, _SC, "raw", "industry",            "str",   "Industry classification"),
     _c("Mkt Cap ($B)",       "Fundamentals", _QS, _SC, "raw", "marketCap",           "float", "Market capitalisation in billions USD"),
     _c("Sector",             "Fundamentals", _QS, _SC, "raw", "sector",              "str",   "Sector classification"),
@@ -188,8 +189,7 @@ COLUMNS = [
     _c("Total Cash ($B)",     "Extended Valuation", _QS, _SC, "raw", "total_cash",              "float",  "Total cash and equivalents in billions USD"),
     _c("Total Debt ($B)",     "Extended Valuation", _QS, _SC, "raw", "total_debt_spot",         "float",  "Total debt in billions USD (spot from quoteSummary)"),
     _c("Trailing EPS",        "Extended Valuation", _QS, _SC, "raw", "trailing_eps",            "float",  "Trailing 12M EPS"),
-    _c("Trailing PE",         "Extended Valuation", _QS, _SC, "raw", "trailing_pe",             "float",  "Trailing 12M P/E ratio"),
-    _c("Trailing PEG",        "Extended Valuation", _QS, _SC, "raw", "trailing_peg",            "float",  "Trailing PEG ratio"),
+    _c("Trailing PE",         "Extended Valuation", _QS, _SC, "raw", "summaryDetail.trailingPE", "float",  "Trailing 12M P/E ratio"),
 
     # ── Avg $Vol / Mkt Cap ────────────────────────────────────────────────────
     _c("Avg $Vol 20D / Mkt Cap%", "Avg $Vol / Mkt Cap", _YFD, _SC, "computed", "avg_dollar_vol_20d / market_cap", "float%", "20D avg dollar volume as % of mkt cap (liquidity proxy)"),
@@ -198,11 +198,11 @@ COLUMNS = [
     # ── Income Statement ──────────────────────────────────────────────────────
     _c("Q Revenue ($B)",      "Income Statement", _TS, _SC, "raw",      "q_revenue",                   "float",  "Latest quarterly revenue in billions (from fundamentals DB)"),
     _c("A Revenue ($B)",      "Income Statement", _TS, _SC, "raw",      "a_revenue",                   "float",  "Latest annual revenue in billions (from fundamentals DB)"),
-    _c("Q Revenue YoY%",      "Income Statement", _TS, _SC, "computed", "q_rev_yoy",                   "float%", "Quarterly revenue YoY % change"),
+    _c("Q Revenue YoY%",      "Income Statement", _QS, _SC, "computed", "financialData.revenueGrowth", "float%", "Latest-quarter revenue YoY % from Yahoo financialData.revenueGrowth (F3.1); Finviz-actual-vs-prior-year-timeseries fallback only when Yahoo lacks the latest quarter"),
     _c("A Revenue YoY%",      "Income Statement", _TS, _SC, "computed", "a_rev_yoy",                   "float%", "Annual revenue YoY % change"),
     _c("Q EPS ($)",           "Income Statement", _TS, _SC, "raw",      "q_eps",                       "float",  "Latest quarterly EPS in dollars"),
     _c("A EPS ($)",           "Income Statement", _TS, _SC, "raw",      "a_eps",                       "float",  "Latest annual EPS in dollars"),
-    _c("Q EPS YoY%",          "Income Statement", _TS, _SC, "computed", "q_eps_yoy",                   "float%", "Quarterly EPS YoY % change"),
+    _c("Q EPS YoY%",          "Income Statement", _QS, _SC, "computed", "financialData.earningsGrowth", "float%", "Latest-quarter EPS YoY % from Yahoo financialData.earningsGrowth (F3.2); Finviz-actual-vs-prior-year-timeseries fallback only when Yahoo lacks the latest quarter"),
     _c("A EPS YoY%",          "Income Statement", _TS, _SC, "computed", "a_eps_yoy",                   "float%", "Annual EPS YoY % change"),
     _c("A EBITDA ($B)",       "Income Statement", _TS, _SC, "raw",      "annualEBITDA",                "float",  "Latest annual EBITDA in billions"),
     _c("A EBITDA YoY%",       "Income Statement", _TS, _SC, "computed", "annualEBITDA",                "float%", "Annual EBITDA YoY % change"),
@@ -348,6 +348,8 @@ COLUMNS = [
     _c("52W High Close",       "High/Low Levels (Close-Based)", _YFD, _SC, "raw",      "high_close_52w",          "float",  "Highest closing price over trailing 52 weeks"),
     _c("52W Low Close",        "High/Low Levels (Close-Based)", _YFD, _SC, "raw",      "low_close_52w",           "float",  "Lowest closing price over trailing 52 weeks"),
     _c("From 52W Low Close%",  "High/Low Levels (Close-Based)", _YFD, _SC, "computed", "pct_from_low_close_52w",  "float%", "% above the 52-week closing low"),
+    _c("26W Low Close",        "High/Low Levels (Close-Based)", _YFD, _SC, "raw",      "low_close_26w",           "float",  "Lowest closing price over trailing 26 weeks (126 trading days)"),
+    _c("x Above 26W Low",      "High/Low Levels (Close-Based)", _YFD, _SC, "computed", "px_over_26w_low",         "float",  "Latest close / 26W low close (a multiple; 3.0 = 3x above)"),
     _c("3Y High Close",        "High/Low Levels (Close-Based)", _YFD, _SC, "raw",      "high_close_3y",           "float",  "Highest closing price over trailing 3 years"),
     _c("3Y Low Close",         "High/Low Levels (Close-Based)", _YFD, _SC, "raw",      "low_close_3y",            "float",  "Lowest closing price over trailing 3 years"),
     _c("From 3Y Low Close%",   "High/Low Levels (Close-Based)", _YFD, _SC, "computed", "pct_from_low_close_3y",   "float%", "% above the 3-year closing low"),
@@ -365,6 +367,7 @@ COLUMNS = [
     _c("From EMA50%",  "Price vs MA (%)", _YFD, _SC, "computed", "pct_from_ema50",   "float%", "% above/below 50-day EMA"),
     _c("From EMA9%",   "Price vs MA (%)", _YFD, _SC, "computed", "pct_from_ema9",    "float%", "% above/below 9-day EMA"),
     _c("From SMA10%",  "Price vs MA (%)", _YFD, _SC, "computed", "pct_from_sma10",   "float%", "% above/below 10-day SMA"),
+    _c("From SMA100%", "Price vs MA (%)", _YFD, _SC, "computed", "pct_from_sma100",  "float%", "% above/below 100-day SMA"),
     _c("From SMA150%", "Price vs MA (%)", _YFD, _SC, "computed", "pct_from_sma150",  "float%", "% above/below 150-day SMA"),
     _c("From SMA20%",  "Price vs MA (%)", _YFD, _SC, "computed", "pct_from_sma20",   "float%", "% above/below 20-day SMA"),
     _c("From SMA200%", "Price vs MA (%)", _YFD, _SC, "computed", "pct_from_sma200",  "float%", "% above/below 200-day SMA"),
@@ -392,6 +395,9 @@ COLUMNS = [
     _c("MACD Line",   "Momentum", _YFD, _SC, "computed", "macd_line",   "float", "MACD line (12-day EMA − 26-day EMA)"),
     _c("MACD Signal", "Momentum", _YFD, _SC, "computed", "macd_signal", "float", "MACD signal line (9-day EMA of MACD)"),
     _c("RSI14",       "Momentum", _YFD, _SC, "computed", "rsi14",       "float", "14-period RSI (>70 overbought, <30 oversold)"),
+    _c("Max RSI 60D", "Momentum", _YFD, _SC, "computed", "max_rsi_60d", "float", "Highest RSI14 over the last 60 sessions"),
+    _c("Max RSI 90D", "Momentum", _YFD, _SC, "computed", "max_rsi_90d", "float", "Highest RSI14 over the last 90 sessions"),
+    _c("20D Px%",     "Momentum", _YFD, _SC, "computed", "ret_20d",     "float%", "20-trading-day close price return %"),
     _c("Stoch D",     "Momentum", _YFD, _SC, "computed", "stoch_d",     "float", "Stochastic %D (3-period SMA of %K)"),
     _c("Stoch K",     "Momentum", _YFD, _SC, "computed", "stoch_k",     "float", "Stochastic %K (14-period)"),
 
@@ -420,6 +426,8 @@ COLUMNS = [
     _c("Avg $Vol 50D",       "Volume", _YFD, _SC, "computed", "avg_dollar_vol_50d",    "float", "Avg daily dollar volume over 50 days"),
     _c("CMF20",              "Volume", _YFD, _SC, "computed", "cmf20",                 "float", "Chaikin Money Flow over 20 periods (−1 to +1)"),
     _c("Med Vol 50D",        "Volume", _YFD, _SC, "computed", "median_volume_50d",     "float", "Median daily volume over 50 days"),
+    _c("Med Vol Ratio 60D%", "Volume", _YFD, _SC, "computed", "med_vol_ratio_60d",     "float%", "Median volume of last 60 sessions vs prior 60 (% change)"),
+    _c("Med Vol Ratio 90D%", "Volume", _YFD, _SC, "computed", "med_vol_ratio_90d",     "float%", "Median volume of last 90 sessions vs prior 90 (% change)"),
     _c("OBV",                "Volume", _YFD, _SC, "computed", "obv",                   "float", "On-Balance Volume (cumulative)"),
     _c("Rel Vol 20D",        "Volume", _YFD, _SC, "computed", "rel_vol_20d",           "float", "Today's volume / 20-day median volume"),
     _c("Rel Vol 50D",        "Volume", _YFD, _SC, "computed", "rel_vol_50d",           "float", "Today's volume / 50-day median volume"),
@@ -477,15 +485,54 @@ COLUMNS = [
     _c("SMA20",  "SMA Values", _YFD, _SC, "raw", "sma20",  "float", "20-day simple moving average of close"),
     _c("SMA200", "SMA Values", _YFD, _SC, "raw", "sma200", "float", "200-day simple moving average of close"),
     _c("SMA50",  "SMA Values", _YFD, _SC, "raw", "sma50",  "float", "50-day simple moving average of close"),
+    _c("SMA100", "SMA Values", _YFD, _SC, "raw", "sma100", "float", "100-day simple moving average of close"),
 
     # ── MA Alignment (Raw) ────────────────────────────────────────────────────
     _c("MA10>MA20",   "MA Alignment (Raw)", _YFD, _SC, "raw", "ma10_gt_ma20",   "bool", "Raw DB boolean: SMA10 > SMA20 (tech_indicators)"),
     _c("MA150>MA200", "MA Alignment (Raw)", _YFD, _SC, "raw", "ma150_gt_ma200", "bool", "Raw DB boolean: SMA150 > SMA200"),
     _c("MA20>MA50",   "MA Alignment (Raw)", _YFD, _SC, "raw", "ma20_gt_ma50",   "bool", "Raw DB boolean: SMA20 > SMA50"),
+    _c("MA50>MA100",  "MA Alignment (Raw)", _YFD, _SC, "raw", "ma50_gt_ma100",  "bool", "Raw DB boolean: SMA50 > SMA100"),
+    _c("MA100>MA150", "MA Alignment (Raw)", _YFD, _SC, "raw", "ma100_gt_ma150", "bool", "Raw DB boolean: SMA100 > SMA150"),
     _c("MA50>MA150",  "MA Alignment (Raw)", _YFD, _SC, "raw", "ma50_gt_ma150",  "bool", "Raw DB boolean: SMA50 > SMA150"),
 
     # ── Tech Metadata ─────────────────────────────────────────────────────────
     _c("Finalized", "Tech Metadata", _YFD, _SC, "raw", "is_finalized", "bool", "True if tech data was fetched after NYSE 4pm ET close (data is final for the day)"),
+
+    # ── ETF Screen — technicals (tech_indicators, asset_type='etf') ────────────
+    # New tech columns are also computed for the ETF screener; several are usable
+    # for stocks too once wired into the stock scan.
+    _c("Trend Score",   "ETF Screen (Technical)", _YFD, _SC, "computed", "trend_score",        "float",  "ETF 0–100 composite: MA alignment, momentum, RS-vs-SPY, RSI health, drawdown below the 52w high, volume (scoring.compute_trend_score; recomputed on every read, not read from the stored column)"),
+    _c("1D %",          "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_1d",             "float%", "Adj-Close return over the last 1 trading day"),
+    _c("5D %",          "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_5d",             "float%", "Adj-Close return over the last 5 trading days"),
+    _c("10D %",         "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_10d",            "float%", "Adj-Close return over the last 10 trading days"),
+    _c("60D %",         "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_60d",            "float%", "Adj-Close return over the last 60 trading days"),
+    _c("126D %",        "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_126d",           "float%", "Adj-Close return over the last 126 trading days"),
+    _c("252D %",        "ETF Screen (Technical)", _YFD, _SC, "computed", "ret_252d",           "float%", "Adj-Close return over the last 252 trading days"),
+    _c("RS SPY 20D",    "ETF Screen (Technical)", _YFD, _SC, "computed", "rs_spy_20d",         "float",  "Relative strength vs SPY over 20D: (1+etf_ret)/(1+spy_ret); >1 = out-performing"),
+    _c("RS SPY 60D",    "ETF Screen (Technical)", _YFD, _SC, "computed", "rs_spy_60d",         "float",  "Relative strength vs SPY over 60D; 1.0 = in line with SPY"),
+    _c("RS SPY 126D",   "ETF Screen (Technical)", _YFD, _SC, "computed", "rs_spy_126d",        "float",  "Relative strength vs SPY over 126D"),
+    _c("Beta SPY 60D",  "ETF Screen (Technical)", _YFD, _SC, "computed", "beta_spy_60d",       "float",  "Beta vs SPY from 60 daily returns"),
+    _c("Corr SPY 60D",  "ETF Screen (Technical)", _YFD, _SC, "computed", "corr_spy_60d",       "float",  "Correlation of daily returns vs SPY over 60D"),
+    _c("RSI Δ5D",       "ETF Screen (Technical)", _YFD, _SC, "computed", "rsi_change_5d",      "float",  "Change in RSI(14) over the last 5 sessions"),
+    _c("Vol Ratio",     "ETF Screen (Technical)", _YFD, _SC, "computed", "vol_ratio",          "float",  "Realized vol 20D / 60D (>1 = volatility expanding)"),
+    _c("BB Width",      "ETF Screen (Technical)", _YFD, _SC, "computed", "bb_width",           "float",  "Bollinger band width as % of the middle band"),
+    _c("BB Width %ile", "ETF Screen (Technical)", _YFD, _SC, "computed", "bb_width_percentile","float%", "Percentile rank of current BB width over the trailing 1y"),
+    _c("Cust Px%",      "ETF Screen (Technical)", _PHD, _SC, "computed", "price_history", "float%", "ETF spot price % change over the user-defined date range (Custom Period)"),
+    _c("Cust Vol%",     "ETF Screen (Technical)", _PHD, _SC, "computed", "price_history", "float%", "ETF spot volume % change over the user-defined date range (Custom Period)"),
+    _c("Cust Avg Px%",  "ETF Screen (Technical)", _PHD, _SC, "computed", "price_history", "float%", "ETF rolling-avg daily price % change over the user-defined date range"),
+    _c("Cust Avg Vol%", "ETF Screen (Technical)", _PHD, _SC, "computed", "price_history", "float%", "ETF rolling-avg daily volume % change over the user-defined date range"),
+
+    # ── ETF Screen — fund profile (etf_profile) ────────────────────────────────
+    _c("Category",    "ETF Screen (Fund)", _QS, _SC, "raw", "category",          "str",    "Morningstar-style fund category (e.g. Large Growth)"),
+    _c("AUM ($B)",    "ETF Screen (Fund)", _QS, _SC, "raw", "aum",               "float",  "Assets under management in USD billions (totalAssets)"),
+    _c("Expense %",   "ETF Screen (Fund)", _QS, _SC, "raw", "expense_ratio",     "float%", "Annual net expense ratio (%)"),
+    _c("Yield %",     "ETF Screen (Fund)", _QS, _SC, "raw", "yield_pct",         "float%", "Trailing distribution yield (%)"),
+    _c("YTD Ret %",   "ETF Screen (Fund)", _QS, _SC, "raw", "ytd_return",        "float%", "Year-to-date total return (%)"),
+    _c("3Y Ret %",    "ETF Screen (Fund)", _QS, _SC, "raw", "three_year_return", "float%", "3-year average annual return (%)"),
+    _c("5Y Ret %",    "ETF Screen (Fund)", _QS, _SC, "raw", "five_year_return",  "float%", "5-year average annual return (%)"),
+    _c("Beta 3Y",     "ETF Screen (Fund)", _QS, _SC, "raw", "beta_3y",           "float",  "3-year beta (Yahoo beta3Year)"),
+    _c("Fund Family", "ETF Screen (Fund)", _QS, _SC, "raw", "fund_family",       "str",    "Fund issuer / family (e.g. Invesco, Vanguard)"),
+    _c("NAV",         "ETF Screen (Fund)", _QS, _SC, "raw", "nav",               "float",  "Net asset value per share"),
 ]
 
 

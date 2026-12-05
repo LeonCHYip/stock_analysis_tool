@@ -46,7 +46,7 @@ import pandas as pd
 import ta
 import yfinance as yf
 
-from yf_session import YF_SESSION
+from yf_session import YF_SESSION, YF_DL_LOCK
 
 from market_calendar import (
     get_missing_trading_days, nyse_close_passed_today,
@@ -59,12 +59,53 @@ CST = ZoneInfo("America/Chicago")
 
 _BATCH_SIZE = 100   # yf.download tickers per call
 
+# Two-tier incremental download (fetch_and_store_bulk): tickers with
+# confirmed full-depth history (see ticker_history_depth) only need a small
+# recent window downloaded each scan, not the whole 10y window every time.
+_CHECK_WINDOW_DAYS = 60      # small check-window download size
+# NOTE: the fast path's DB-history read (get_price_history_before) is
+# deliberately NOT capped to _compute_all_indicators' bounded-window fields
+# (756 trading days / "3Y" fields etc.) -- OBV and the A/D line are
+# UNBOUNDED cumulative sums over whatever series is passed in, so truncating
+# the read would silently change their value versus what a full download
+# would have produced (verified empirically: capping to ~3y produced OBV/
+# ad_line off by orders of magnitude between two consecutive scans of the
+# same ticker with no new trading activity). The read is local DuckDB I/O,
+# not a network call, so reading everything stored is cheap regardless.
+# Fast-path safety net: if the assembled DataFrame is anomalously shallow for a
+# ticker that SHOULD have deep history (a transient empty/short older-DB read),
+# computing it would silently store a partial row -- every window >= 50 bars
+# (sma50/150/200, ema200) NULL while short windows/RSI look fine. Below this
+# many rows such a ticker is re-routed to a full download instead of saved
+# partial. 220 covers sma200's 200-bar need plus buffer.
+_MIN_ASSEMBLED_ROWS = 220
+# A depth anchor (ticker_history_depth.earliest_date) older than this many
+# calendar days (~275 trading days) means the ticker genuinely should have
+# >= 220 bars, so a shallow assembly is a bug, not a young ticker.
+_DEEP_HISTORY_MIN_DAYS = 400
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _extract_price_rows(df: pd.DataFrame) -> list[tuple]:
-    """Extract (date_str, open, high, low, close, volume) tuples from an OHLCV DataFrame."""
-    sub = df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+def _extract_price_rows(df: pd.DataFrame, since: str | None = None) -> list[tuple]:
+    """Extract (date_str, open, high, low, close, adj_close, volume) tuples
+    from an OHLCV DataFrame. adj_close is None if the DataFrame has no
+    "Adj Close" column (defensive -- yf.download with auto_adjust=False
+    always includes it in practice).
+
+    `since`: if given, only rows with date >= since are returned. Only pass
+    this when a revision check (see _price_history_needs_full_reupload) has
+    confirmed the ticker's older history hasn't been retroactively restated
+    (e.g. by a stock split) since it was last stored -- a split rewrites the
+    ENTIRE historical series, not just recent days, so trimming to a recent
+    tail is only safe once that's been verified, not by default."""
+    cols = ["Open", "High", "Low", "Close", "Volume"]
+    has_adj = "Adj Close" in df.columns
+    if has_adj:
+        cols.append("Adj Close")
+    sub = df[cols].dropna(subset=["Close"])
+    if since is not None:
+        sub = sub[sub.index >= since]
     rows = []
     for idx, row in sub.iterrows():
         d = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
@@ -72,10 +113,93 @@ def _extract_price_rows(df: pd.DataFrame) -> list[tuple]:
         h = _safe(row["High"], 4)
         l = _safe(row["Low"], 4)
         c = _safe(row["Close"], 4)
+        ac = _safe(row["Adj Close"], 4) if has_adj else None
         v = _safe_int(row["Volume"])
         if c is not None:
-            rows.append((d, o, h, l, c, v))
+            rows.append((d, o, h, l, c, ac, v))
     return rows
+
+
+_UNSET = object()
+
+
+def _price_history_needs_full_reupload(last_stored_date: str | None,
+                                        stored_close: float | None,
+                                        df: pd.DataFrame,
+                                        stored_adj_close=_UNSET) -> bool:
+    """True if `df`'s freshly downloaded raw Close at `last_stored_date`
+    doesn't exactly match what's already stored there -- signals the
+    ticker's historical OHLC may have been retroactively revised (a stock
+    split restates the ENTIRE series, not just recent rows) since we last
+    saved it, so a full re-upload is required rather than just the recent
+    tail. Any inconclusive case (no prior date, no stored value, date not
+    present in the fresh download) also returns True -- default to the
+    slow-but-correct full upload whenever the fast path can't be verified.
+    Compares against raw "Close" (not adjusted), matching what
+    _extract_price_rows actually stores."""
+    if not last_stored_date or stored_close is None:
+        return True
+    try:
+        ts = pd.Timestamp(last_stored_date)
+        if ts not in df.index:
+            return True
+        fresh_close = _safe(df.loc[ts, "Close"], 4)
+        fresh_adj = (_safe(df.loc[ts, "Adj Close"], 4)
+                     if "Adj Close" in df.columns else None)
+    except Exception:
+        return True
+    if fresh_close is None or fresh_close != stored_close:
+        return True
+    # Dividends: an ex-dividend date restates every earlier *adjusted* close
+    # while leaving raw Close untouched, so the raw-Close check above can't
+    # see it. Indicators use Adj Close for returns (see "RC" in
+    # _compute_all_indicators), so splicing stale stored adj_close onto a
+    # freshly adjusted tail would create a fake one-day return at the seam.
+    # Only checked when the caller passes the stored adj_close.
+    if stored_adj_close is not _UNSET and fresh_adj is not None:
+        if stored_adj_close is None:
+            return True
+        if not math.isclose(fresh_adj, stored_adj_close, rel_tol=1e-6, abs_tol=2e-4):
+            return True
+    return False
+
+
+def _assemble_price_df(older_rows: list[tuple], fresh_df: pd.DataFrame) -> pd.DataFrame:
+    """Concatenate DB-stored history (`older_rows`, strictly before
+    fresh_df's start -- see storage.get_price_history_before) with a
+    freshly downloaded small check-window DataFrame into one continuous
+    DataFrame matching _compute_all_indicators' expected input shape
+    (DatetimeIndex; Open/High/Low/Close/Volume/Adj Close columns).
+
+    older_rows: (date_str, open, high, low, close, adj_close, volume)
+    tuples. Older rows generally lack adj_close (added to price_history
+    after this feature shipped) -- left NaN, which
+    _compute_all_indicators' existing per-row fallback already handles by
+    using raw Close for just those rows."""
+    if older_rows:
+        older = pd.DataFrame(
+            older_rows,
+            columns=["date", "Open", "High", "Low", "Close", "Adj Close", "Volume"],
+        )
+        older["date"] = pd.to_datetime(older["date"])
+        older = older.set_index("date")
+    else:
+        older = pd.DataFrame(
+            columns=["Open", "High", "Low", "Close", "Adj Close", "Volume"],
+            index=pd.DatetimeIndex([], name="date"),
+        )
+
+    fresh = fresh_df.copy()
+    if isinstance(fresh.columns, pd.MultiIndex):
+        fresh.columns = fresh.columns.get_level_values(0)
+    if "Adj Close" not in fresh.columns:
+        fresh["Adj Close"] = pd.NA
+    fresh = fresh[["Open", "High", "Low", "Close", "Adj Close", "Volume"]]
+
+    combined = pd.concat([older, fresh])
+    combined = combined[~combined.index.duplicated(keep="last")]
+    return combined.sort_index()
+
 
 def _safe(v, ndigits=2):
     try:
@@ -202,6 +326,7 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         sma10  = ta.trend.SMAIndicator(close, window=10).sma_indicator()
         sma20  = ta.trend.SMAIndicator(close, window=20).sma_indicator()
         sma50  = ta.trend.SMAIndicator(close, window=50).sma_indicator()
+        sma100 = ta.trend.SMAIndicator(close, window=100).sma_indicator()
         sma150 = ta.trend.SMAIndicator(close, window=150).sma_indicator()
         sma200 = ta.trend.SMAIndicator(close, window=200).sma_indicator()
         ema9   = ta.trend.EMAIndicator(close, window=9).ema_indicator()
@@ -268,6 +393,7 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         v_sma10  = _safe(_last(sma10))
         v_sma20  = _safe(_last(sma20))
         v_sma50  = _safe(_last(sma50))
+        v_sma100 = _safe(_last(sma100))
         v_sma150 = _safe(_last(sma150))
         v_sma200 = _safe(_last(sma200))
         v_ema9   = _safe(_last(ema9))
@@ -281,6 +407,10 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         ma20_gt_ma50   = (v_sma20 > v_sma50)   if _all_ma else None
         ma50_gt_ma150  = (v_sma50 > v_sma150)  if _all_ma else None
         ma150_gt_ma200 = (v_sma150 > v_sma200) if _all_ma else None
+        # MA50 > MA100 > MA150 (momentum screen) -- SMA100 is not part of _all_ma,
+        # so guard on its own availability.
+        ma50_gt_ma100  = (v_sma50 > v_sma100)  if (v_sma50 is not None and v_sma100 is not None) else None
+        ma100_gt_ma150 = (v_sma100 > v_sma150) if (v_sma100 is not None and v_sma150 is not None) else None
 
         # MA slopes
         def _slope(series: pd.Series, lookback: int) -> float | None:
@@ -315,6 +445,7 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         pct_from_sma10  = _pct_from_ma(latest_close, v_sma10)
         pct_from_sma20  = _pct_from_ma(latest_close, v_sma20)
         pct_from_sma50  = _pct_from_ma(latest_close, v_sma50)
+        pct_from_sma100 = _pct_from_ma(latest_close, v_sma100)
         pct_from_sma150 = _pct_from_ma(latest_close, v_sma150)
         pct_from_sma200 = _pct_from_ma(latest_close, v_sma200)
         pct_from_ema9   = _pct_from_ma(latest_close, v_ema9)
@@ -331,6 +462,20 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         avg_dv20 = _safe(dollar_vol.tail(20).mean(), 0)
         avg_dv50 = _safe(dollar_vol.tail(50).mean(), 0)
         med_vol50 = _safe(volume.tail(50).median(), 0)
+
+        # Median-volume regime shift: median of the last N sessions vs the
+        # median of the prior N (% change). Median (not mean) to resist single
+        # blow-off-volume days. Needs 2N sessions; else None.
+        def _med_vol_ratio(nwin: int) -> float | None:
+            if len(volume) < 2 * nwin:
+                return None
+            recent = volume.tail(nwin).median()
+            prior  = volume.iloc[-2 * nwin:-nwin].median()
+            if prior and prior != 0 and not pd.isna(recent) and not pd.isna(prior):
+                return _safe((recent - prior) / abs(prior) * 100)
+            return None
+        med_vol_ratio_60d = _med_vol_ratio(60)
+        med_vol_ratio_90d = _med_vol_ratio(90)
 
         # 1D volume %
         raw_vol = volume.replace(0, np.nan)
@@ -380,8 +525,33 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         close_52w = close.tail(252)
         high_close_52w = _safe(close_52w.max())
         low_close_52w  = _safe(close_52w.min())
-        high_close_3y  = _safe(close.max())
-        low_close_3y   = _safe(close.min())
+        # "3Y" fields are explicitly capped to the trailing 756 trading days
+        # (252*3) -- NOT close.max()/close.min() over the whole fetched
+        # series. With a 3y fetch window those were equivalent, which is
+        # exactly why this was previously written as the unbounded form; now
+        # that the fetch window is 10y, close.max() would silently become an
+        # ALL-TIME high/low while the column stays labeled "3Y". .tail(756)
+        # degrades gracefully to "all available" for tickers with under 3
+        # years of history, same as before.
+        close_3y = close.tail(756)
+        high_close_3y  = _safe(close_3y.max())
+        low_close_3y   = _safe(close_3y.min())
+
+        # 26-week (126 trading day) low + how many times price is above it
+        # (momentum screen: "3x above 26W low" -> px_over_26w_low >= 3).
+        close_26w = close.tail(126)
+        low_close_26w = _safe(close_26w.min())
+        px_over_26w_low = _safe(latest_close / low_close_26w) \
+            if (latest_close and low_close_26w and low_close_26w != 0) else None
+
+        # 20-trading-day close return % (momentum screen: >= +10).
+        ret_20d = _safe((latest_close / _safe(close.iloc[-21]) - 1) * 100) \
+            if (len(close) >= 21 and latest_close and _safe(close.iloc[-21])) else None
+
+        # Rolling max RSI(14) over the last 60 / 90 sessions (momentum screen:
+        # peaked > 80 recently). rsi14 is the full Series computed above.
+        max_rsi_60d = _safe(rsi14.tail(60).max()) if len(rsi14.dropna()) else None
+        max_rsi_90d = _safe(rsi14.tail(90).max()) if len(rsi14.dropna()) else None
 
         pct_from_high_close_52w = _pct_from_ma(latest_close, high_close_52w)
         pct_from_low_close_52w  = _pct_from_ma(latest_close, low_close_52w)
@@ -404,7 +574,9 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         made_high_22d  = bool(h_today >= float(high.tail(22).max()))  if n >= 22  else None
         made_high_252d = bool(h_today >= float(high.tail(252).max())) if n >= 252 else None
         made_high_3m   = bool(h_today >= float(high.tail(63).max()))  if n >= 63  else None
-        made_high_3y   = bool(h_today >= float(high.max()))           if n >= 1   else None
+        # Capped to trailing 756 trading days, not high.max() over the whole
+        # fetch window -- see the close_3y comment above for why.
+        made_high_3y   = bool(h_today >= float(high.tail(756).max())) if n >= 1   else None
         made_low_5d    = bool(l_today <= float(low.tail(5).min()))    if n >= 5   else None
         made_low_22d   = bool(l_today <= float(low.tail(22).min()))   if n >= 22  else None
         made_low_252d  = bool(l_today <= float(low.tail(252).min()))  if n >= 252 else None
@@ -419,7 +591,8 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         days_since_5d_high  = _days_since_intraday_high(high.tail(5))   if n >= 5   else None
         days_since_22d_high = _days_since_intraday_high(high.tail(22))  if n >= 22  else None
         days_since_3m_high  = _days_since_intraday_high(high.tail(63))  if n >= 63  else None
-        days_since_3y_high  = _days_since_intraday_high(high)           if n >= 1   else None
+        # Capped to trailing 756 trading days -- see the close_3y comment above.
+        days_since_3y_high  = _days_since_intraday_high(high.tail(756)) if n >= 1   else None
 
         # Days since the prior-window high, EXCLUDING today (0 = yesterday was the high).
         # Useful for measuring how long a consolidation lasted before a breakout.
@@ -434,12 +607,16 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         days_since_prior_high_22d  = _days_since_prior_high(high, 22)
         days_since_prior_high_63d  = _days_since_prior_high(high, 63)
         days_since_prior_high_252d = _days_since_prior_high(high, 252)
-        # 3Y: use all available history before today (mirrors made_high_3y semantics)
-        if n > 1:
-            prior_all = high.iloc[:n - 1]
-            days_since_prior_high_3y = int(len(prior_all) - 1 - prior_all.values.argmax())
-        else:
-            days_since_prior_high_3y = None
+        # 3Y: same helper as the other windows now that it's a real bounded
+        # window (756 trading days) rather than "whatever we happened to
+        # fetch". Previously this was special-cased to use ALL history
+        # before today because, at the old 3y fetch window, "all history"
+        # and "756 trading days" were roughly the same thing -- with a 10y
+        # window they are not. This also changes behavior for tickers with
+        # under 756+1 days of history: None (insufficient data), matching
+        # every sibling *_prior_high_Nd field's convention, rather than the
+        # old silent fallback to whatever partial history existed.
+        days_since_prior_high_3y = _days_since_prior_high(high, 756)
 
         # Close-based pct from high for short windows
         high_close_5d  = _safe(close.tail(5).max())   if n >= 5  else None
@@ -482,6 +659,42 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
             realized_vol_20d = _safe(log_ret.tail(20).std() * math.sqrt(252) * 100)
         if len(log_ret) >= 60:
             realized_vol_60d = _safe(log_ret.tail(60).std() * math.sqrt(252) * 100)
+
+        # ── ETF-screener extras (benchmark-free; also useful for stocks) ──────
+        # Multi-horizon Adj-Close returns (%); ret_20d is computed above.
+        def _hret(n: int):
+            if len(close) < n + 1 or not latest_close:
+                return None
+            prev = _safe(close.iloc[-(n + 1)])
+            return _safe((latest_close / prev - 1) * 100) if prev else None
+        ret_1d   = _hret(1)
+        ret_5d   = _hret(5)
+        ret_10d  = _hret(10)
+        ret_60d  = _hret(60)
+        ret_126d = _hret(126)
+        ret_252d = _hret(252)
+
+        # Bollinger band width (% of middle band) + its 1y rolling percentile.
+        bb_width = None
+        bb_width_percentile = None
+        _bbw_series = ((bb_upper - bb_lower) / bb_middle * 100).replace(
+            [np.inf, -np.inf], np.nan)
+        if _bbw_series.notna().any():
+            bb_width = _safe(_last(_bbw_series))
+            _bbw_win = _bbw_series.dropna().tail(252)
+            if len(_bbw_win) >= 20 and bb_width is not None:
+                bb_width_percentile = _safe((_bbw_win < bb_width).mean() * 100)
+
+        # RSI(14) change over the last 5 sessions.
+        rsi_change_5d = None
+        if len(rsi14.dropna()) >= 6:
+            _r_now, _r_prev = _last(rsi14), _safe(rsi14.iloc[-6])
+            if _r_now is not None and _r_prev is not None:
+                rsi_change_5d = _safe(_r_now - _r_prev)
+
+        # Short/long realized-vol ratio (>1 = volatility expanding).
+        vol_ratio = _safe(realized_vol_20d / realized_vol_60d) \
+            if (realized_vol_20d and realized_vol_60d) else None
 
         # ── Max drawdown ──────────────────────────────────────────────────────
         def _max_drawdown(series: pd.Series) -> float | None:
@@ -630,6 +843,7 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
             "sma10":               v_sma10,
             "sma20":               v_sma20,
             "sma50":               v_sma50,
+            "sma100":              v_sma100,
             "sma150":              v_sma150,
             "sma200":              v_sma200,
             "ema9":                v_ema9,
@@ -638,11 +852,15 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
             "ema200":              v_ema200,
             "ma10_gt_ma20":        ma10_gt_ma20,
             "ma20_gt_ma50":        ma20_gt_ma50,
+            "ma50_gt_ma100":       ma50_gt_ma100,
+            "ma100_gt_ma150":      ma100_gt_ma150,
             "ma50_gt_ma150":       ma50_gt_ma150,
             "ma150_gt_ma200":      ma150_gt_ma200,
             "sma50_slope_20d":     sma50_slope_20d,
             "pct_from_sma200":     pct_from_sma200,
             "rsi14":               _safe(_last(rsi14)),
+            "max_rsi_60d":         max_rsi_60d,
+            "max_rsi_90d":         max_rsi_90d,
             "macd_line":           _safe(_last(macd_line)),
             "macd_signal":         _safe(_last(macd_signal)),
             "macd_hist":           _safe(_last(macd_hist)),
@@ -663,6 +881,8 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
             "avg_dollar_vol_20d":  avg_dv20,
             "avg_dollar_vol_50d":  avg_dv50,
             "median_volume_50d":   med_vol50,
+            "med_vol_ratio_60d":   med_vol_ratio_60d,
+            "med_vol_ratio_90d":   med_vol_ratio_90d,
             "high_52w":            high_52w,
             "low_52w":             low_52w,
             "pct_from_52w_high":   pct_from_52w_high,
@@ -672,6 +892,19 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
             "low_close_52w":           low_close_52w,
             "pct_from_high_close_52w": pct_from_high_close_52w,
             "pct_from_low_close_52w":  pct_from_low_close_52w,
+            "low_close_26w":           low_close_26w,
+            "px_over_26w_low":         px_over_26w_low,
+            "ret_20d":                 ret_20d,
+            "ret_1d":                  ret_1d,
+            "ret_5d":                  ret_5d,
+            "ret_10d":                 ret_10d,
+            "ret_60d":                 ret_60d,
+            "ret_126d":                ret_126d,
+            "ret_252d":                ret_252d,
+            "bb_width":                bb_width,
+            "bb_width_percentile":     bb_width_percentile,
+            "rsi_change_5d":           rsi_change_5d,
+            "vol_ratio":               vol_ratio,
             "high_close_3y":           high_close_3y,
             "low_close_3y":            low_close_3y,
             "pct_from_high_close_3y":  pct_from_high_close_3y,
@@ -736,6 +969,7 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
             "pct_from_sma10":      pct_from_sma10,
             "pct_from_sma20":      pct_from_sma20,
             "pct_from_sma50":      pct_from_sma50,
+            "pct_from_sma100":     pct_from_sma100,
             "pct_from_sma150":     pct_from_sma150,
             "pct_from_ema9":       pct_from_ema9,
             "pct_from_ema21":      pct_from_ema21,
@@ -775,6 +1009,48 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
 
     except Exception as e:
         return {"error": f"Technical compute failed for {ticker}: {e}"}
+
+
+def compute_benchmark_rs(etf_close: "pd.Series", spy_close: "pd.Series") -> dict:
+    """Relative strength / beta / correlation of a series vs a benchmark (SPY).
+
+    etf_close, spy_close: Adj-Close (or return-adjusted close) series indexed by
+    date. They are inner-joined on date so mismatched histories align.
+
+    Returns rs_spy_20d/60d/126d -- the cumulative-return ratio
+    (1 + etf_ret) / (1 + spy_ret) over the window, where 1.0 means "in line with
+    SPY" and > 1 means out-performance -- plus beta_spy_60d and corr_spy_60d
+    from a 60-session daily-return regression. A window without enough
+    overlapping data yields None for that field.
+    """
+    out = {"rs_spy_20d": None, "rs_spy_60d": None, "rs_spy_126d": None,
+           "beta_spy_60d": None, "corr_spy_60d": None}
+    if etf_close is None or spy_close is None:
+        return out
+    df = pd.concat([etf_close.rename("e"), spy_close.rename("s")], axis=1).dropna()
+    if len(df) < 2:
+        return out
+    e, s = df["e"], df["s"]
+
+    def _rs(n: int):
+        if len(df) < n + 1:
+            return None
+        er = e.iloc[-1] / e.iloc[-(n + 1)] - 1
+        sr = s.iloc[-1] / s.iloc[-(n + 1)] - 1
+        denom = 1 + sr
+        return _safe((1 + er) / denom, 4) if denom else None
+
+    out["rs_spy_20d"]  = _rs(20)
+    out["rs_spy_60d"]  = _rs(60)
+    out["rs_spy_126d"] = _rs(126)
+
+    j = pd.concat([e.pct_change().rename("e"), s.pct_change().rename("s")],
+                  axis=1).dropna().tail(60)
+    if len(j) >= 30:
+        var = j["s"].var()
+        out["beta_spy_60d"] = _safe(j["e"].cov(j["s"]) / var, 3) if var else None
+        out["corr_spy_60d"] = _safe(j["e"].corr(j["s"]), 3)
+    return out
 
 
 # ── Also expose a dict compatible with the old data_fetcher.py format ─────────
@@ -836,8 +1112,20 @@ def fetch_and_store_bulk(tickers: list[str],
                          weekly_latest_date: str | None = None,
                          log=print) -> dict[str, dict]:
     """
-    Download 3y OHLCV for `tickers` in batches of 100, compute all indicators,
-    store in tech_indicators table.
+    Compute all indicators for `tickers` in batches of 100 and store in
+    tech_indicators table.
+
+    Two-tier download per batch: tickers with confirmed full-depth history
+    (ticker_history_depth) only need a small recent window downloaded
+    (_CHECK_WINDOW_DAYS) -- the older portion of their indicator-compute
+    DataFrame is read back from price_history instead of re-downloaded.
+    Everything else (new tickers, not-yet-depth-confirmed tickers, and
+    tickers where the small window's revision check fails or is
+    inconclusive) gets the full 10y download, same as every ticker used to
+    get on every single scan. See _price_history_needs_full_reupload for
+    the revision-check mechanics and the ticker_history_depth DDL comment
+    in storage.py for why depth-confirmation uses a completion flag rather
+    than an absolute calendar-age threshold.
 
     Returns {ticker: legacy_tech_dict | {"error": ...}}.
     The legacy_tech_dict format is what indicators.py / evaluate_all() expects
@@ -855,72 +1143,270 @@ def fetch_and_store_bulk(tickers: list[str],
     expected_date = today_str if is_final_session else (
         get_last_trading_day_before_today() or today_str
     )
-    # Explicit date range so yfinance always tries to include today's close
-    _start = (today_et - timedelta(days=3 * 365 + 10)).isoformat()
+    # Explicit date range so yfinance always tries to include today's close.
+    # 10y+10d: the +10 buffer just guards against weekday/holiday edge cases
+    # at the boundary, same as the previous 3y+10 convention. NOTE: the
+    # "3Y"-labeled indicator fields below (high_close_3y etc.) are
+    # deliberately capped to an explicit trailing-756-trading-day slice
+    # rather than "whatever this fetch window is" -- see the comments at
+    # each of those fields. If this window is ever extended further, those
+    # fields do NOT need to change; only truly *unbounded* computations
+    # would need re-auditing.
+    _start = (today_et - timedelta(days=10 * 365 + 10)).isoformat()
     _end   = (today_et + timedelta(days=1)).isoformat()
+    _check_start = (today_et - timedelta(days=_CHECK_WINDOW_DAYS)).isoformat()
 
     for i in range(0, len(tickers), _BATCH_SIZE):
         batch = tickers[i: i + _BATCH_SIZE]
-        _t0 = time.time()
-        log(f"  [tech] yf.download START  batch={i//100 + 1}  tickers={len(batch)}"
-            f"  thread={threading.current_thread().name}  {_diag_res()}")
-        try:
-            raw = yf.download(
-                tickers=batch,
-                start=_start,
-                end=_end,
-                group_by="ticker",
-                auto_adjust=False,
-                threads=False,
-                progress=False,
-                session=YF_SESSION,
-            )
-            log(f"  [tech] yf.download DONE   batch={i//100 + 1}  elapsed={time.time()-_t0:.1f}s"
-                f"  shape={raw.shape}  {_diag_res()}")
-        except Exception as e:
-            log(f"  [tech] yf.download ERROR  batch={i//100 + 1}  elapsed={time.time()-_t0:.1f}s"
-                f"  err={type(e).__name__}: {e}  {_diag_res()}")
-            for t in batch:
-                results[t] = {"error": f"Batch download failed: {e}"}
-            continue
+        batch_no = i // _BATCH_SIZE + 1
 
-        is_multi = isinstance(raw.columns, pd.MultiIndex)
+        # Per-ticker last-stored price_history date + full-depth confirmation,
+        # both via one batched query each. A ticker only qualifies for the
+        # small check-window download once it's both been stored before AND
+        # already had a full-window download complete at some point.
+        _max_dates = storage.get_price_history_max_dates(batch)
+        _depth = storage.get_ticker_history_depth(batch)
 
+        needs_full: list[str] = []
+        check_candidates: list[str] = []
         for ticker in batch:
+            if ticker in _max_dates and ticker in _depth:
+                check_candidates.append(ticker)
+            else:
+                needs_full.append(ticker)
+
+        fast_path_dfs: dict[str, pd.DataFrame] = {}
+
+        # ── Tier 1: small check-window download + revision check ──────────
+        if check_candidates:
+            _t0 = time.time()
+            log(f"  [tech] CHECK yf.download START  batch={batch_no}  tickers={len(check_candidates)}"
+                f"  thread={threading.current_thread().name}  {_diag_res()}")
             try:
-                if is_multi:
-                    if ticker not in raw.columns.get_level_values(0):
-                        results[ticker] = {"error": f"No bulk data for {ticker}"}
-                        continue
-                    df = raw[ticker].copy()
-                else:
-                    df = raw.copy()
-
-                if df.empty or df["Close"].isna().all():
-                    results[ticker] = {"error": f"No price data for {ticker}"}
-                    continue
-
-                fields = _compute_all_indicators(ticker, df, weekly_latest_date)
-                if "error" in fields:
-                    results[ticker] = {"error": fields["error"]}
-                    continue
-
-                as_of = fields.pop("_as_of_date", today_str)
-                # Only finalize if yfinance actually returned the expected trading day's data.
-                # If it returned stale data, keep is_finalized=FALSE so refetch_unfinalized
-                # will pick it up on the next session.
-                row_is_final = is_final_session and (as_of >= expected_date)
-                storage.save_tech_indicators(ticker, as_of, fields, row_is_final)
-                storage.save_price_history(ticker, _extract_price_rows(df))
-
-                # Convert flat fields dict → legacy nested dict for indicators.py
-                fields["_as_of_date"] = as_of  # restore for conversion
-                results[ticker] = tech_dict_to_legacy(fields)
-
+                with YF_DL_LOCK:  # see yf_session.py -- concurrent downloads cross-contaminate
+                    check_raw = yf.download(
+                        tickers=check_candidates,
+                        start=_check_start,
+                        end=_end,
+                        group_by="ticker",
+                        auto_adjust=False,
+                        threads=False,
+                        progress=False,
+                        session=YF_SESSION,
+                    )
+                log(f"  [tech] CHECK yf.download DONE   batch={batch_no}  elapsed={time.time()-_t0:.1f}s"
+                    f"  shape={check_raw.shape}  {_diag_res()}")
             except Exception as e:
-                results[ticker] = {"error": f"Technical compute failed for {ticker}: {e}"}
+                log(f"  [tech] CHECK yf.download ERROR  batch={batch_no}  elapsed={time.time()-_t0:.1f}s"
+                    f"  err={type(e).__name__}: {e}  {_diag_res()}")
+                # Check download failed outright -- fall back to full for all of them.
+                needs_full.extend(check_candidates)
+                check_candidates = []
+
+            if check_candidates:
+                is_check_multi = isinstance(check_raw.columns, pd.MultiIndex)
+                _check_pairs = [(t, _max_dates[t]) for t in check_candidates]
+                _stored_closes = storage.get_price_history_close_at(_check_pairs)
+                _stored_adjs = storage.get_price_history_adj_close_at(_check_pairs)
+                for ticker in check_candidates:
+                    try:
+                        if is_check_multi:
+                            if ticker not in check_raw.columns.get_level_values(0):
+                                needs_full.append(ticker)
+                                continue
+                            small_df = check_raw[ticker].copy()
+                        else:
+                            small_df = check_raw.copy()
+
+                        if small_df.empty or small_df["Close"].isna().all():
+                            needs_full.append(ticker)
+                            continue
+
+                        _last_stored = _max_dates[ticker]
+                        if _price_history_needs_full_reupload(
+                            _last_stored, _stored_closes.get((ticker, _last_stored)), small_df,
+                            _stored_adjs.get((ticker, _last_stored)),
+                        ):
+                            needs_full.append(ticker)
+                            continue
+
+                        fast_path_dfs[ticker] = small_df
+                    except Exception:
+                        needs_full.append(ticker)
+
+        # ── Fast path: assemble DB history + fresh tail, compute, write tail ──
+        if fast_path_dfs:
+            # No min_date: read everything stored so unbounded cumulative
+            # indicators (OBV, A/D line) match what a full download would
+            # have produced (see _CHECK_WINDOW_DAYS comment above).
+            _older = storage.get_price_history_before(
+                list(fast_path_dfs.keys()), _check_start
+            )
+            for ticker, small_df in fast_path_dfs.items():
+                try:
+                    assembled = _assemble_price_df(_older.get(ticker, []), small_df)
+
+                    # Rows stored before adj_close was tracked fall back to raw
+                    # Close in _compute_all_indicators. For a dividend payer that
+                    # splices raw closes onto adjusted ones (a fake drop at the
+                    # seam), so re-download in full once to backfill adj_close.
+                    if "Adj Close" in small_df.columns:
+                        _fresh = small_df.dropna(subset=["Close", "Adj Close"])
+                        _pays_div = bool(len(_fresh)) and not np.allclose(
+                            _fresh["Adj Close"], _fresh["Close"], rtol=1e-6, atol=2e-4)
+                        _older_rows = _older.get(ticker, [])
+                        if _pays_div and any(r[5] is None for r in _older_rows):
+                            needs_full.append(ticker)
+                            continue
+
+                    # Safety net against storing a partial row: a depth-confirmed
+                    # ticker with a genuinely old history anchor should assemble
+                    # deep. If it's shallow, the older-DB read came back short
+                    # (transient) -- re-route to a full download rather than
+                    # compute NULL long-window MAs. Young tickers (recent anchor)
+                    # are let through; their shallow history is real.
+                    _anchor = _depth.get(ticker)
+                    _deep_cutoff = (today_et - timedelta(days=_DEEP_HISTORY_MIN_DAYS)).isoformat()
+                    if (len(assembled) < _MIN_ASSEMBLED_ROWS
+                            and _anchor is not None and _anchor < _deep_cutoff):
+                        needs_full.append(ticker)
+                        continue
+
+                    fields = _compute_all_indicators(ticker, assembled, weekly_latest_date)
+                    if "error" in fields:
+                        results[ticker] = {"error": fields["error"]}
+                        continue
+
+                    as_of = fields.pop("_as_of_date", today_str)
+                    row_is_final = is_final_session and (as_of >= expected_date)
+                    storage.save_tech_indicators(ticker, as_of, fields, row_is_final)
+
+                    # Revision check already confirmed the ticker's older
+                    # history is unchanged -- only the fresh tail needs writing.
+                    _since = (pd.Timestamp(_max_dates[ticker]) - pd.Timedelta(days=10)).date().isoformat()
+                    storage.save_price_history(ticker, _extract_price_rows(small_df, since=_since))
+
+                    fields["_as_of_date"] = as_of
+                    results[ticker] = tech_dict_to_legacy(fields)
+                except Exception as e:
+                    results[ticker] = {"error": f"Technical compute failed for {ticker}: {e}"}
+
+        # ── Tier 2: full 10y download for new/unconfirmed/revised tickers ──
+        if needs_full:
+            _t0 = time.time()
+            log(f"  [tech] FULL yf.download START  batch={batch_no}  tickers={len(needs_full)}"
+                f"  thread={threading.current_thread().name}  {_diag_res()}")
+            try:
+                with YF_DL_LOCK:
+                    raw = yf.download(
+                        tickers=needs_full,
+                        start=_start,
+                        end=_end,
+                        group_by="ticker",
+                        auto_adjust=False,
+                        threads=False,
+                        progress=False,
+                        session=YF_SESSION,
+                    )
+                log(f"  [tech] FULL yf.download DONE   batch={batch_no}  elapsed={time.time()-_t0:.1f}s"
+                    f"  shape={raw.shape}  {_diag_res()}")
+            except Exception as e:
+                log(f"  [tech] FULL yf.download ERROR  batch={batch_no}  elapsed={time.time()-_t0:.1f}s"
+                    f"  err={type(e).__name__}: {e}  {_diag_res()}")
+                for t in needs_full:
+                    results[t] = {"error": f"Batch download failed: {e}"}
+                continue
+
+            is_multi = isinstance(raw.columns, pd.MultiIndex)
+            _depth_updates: dict[str, str] = {}
+
+            for ticker in needs_full:
+                try:
+                    if is_multi:
+                        if ticker not in raw.columns.get_level_values(0):
+                            results[ticker] = {"error": f"No bulk data for {ticker}"}
+                            continue
+                        df = raw[ticker].copy()
+                    else:
+                        df = raw.copy()
+
+                    if df.empty or df["Close"].isna().all():
+                        results[ticker] = {"error": f"No price data for {ticker}"}
+                        continue
+
+                    fields = _compute_all_indicators(ticker, df, weekly_latest_date)
+                    if "error" in fields:
+                        results[ticker] = {"error": fields["error"]}
+                        continue
+
+                    as_of = fields.pop("_as_of_date", today_str)
+                    # Only finalize if yfinance actually returned the expected trading day's data.
+                    # If it returned stale data, keep is_finalized=FALSE so refetch_unfinalized
+                    # will pick it up on the next session.
+                    row_is_final = is_final_session and (as_of >= expected_date)
+                    storage.save_tech_indicators(ticker, as_of, fields, row_is_final)
+
+                    # Always write everything returned, not just the tail: the
+                    # whole point of a full download here is to (re)establish
+                    # full historical depth (new ticker, deeper-than-before
+                    # backfill, or a detected revision) -- a tail-only write
+                    # would silently defeat that.
+                    storage.save_price_history(ticker, _extract_price_rows(df, since=None))
+
+                    _valid_dates = df.dropna(subset=["Close"]).index
+                    if len(_valid_dates):
+                        _depth_updates[ticker] = _valid_dates.min().date().isoformat()
+
+                    # Convert flat fields dict → legacy nested dict for indicators.py
+                    fields["_as_of_date"] = as_of  # restore for conversion
+                    results[ticker] = tech_dict_to_legacy(fields)
+
+                except Exception as e:
+                    results[ticker] = {"error": f"Technical compute failed for {ticker}: {e}"}
+
+            storage.save_ticker_history_depth(_depth_updates)
 
     return results
+
+
+def compute_indicators_history(ticker: str, start_date: str | None,
+                                end_date: str | None, progress=None) -> list[dict]:
+    """Compute the full indicator set AS OF each trading day in [start_date,
+    end_date] for one ticker, from stored price_history -- the on-demand
+    historical fill for the export (tech_indicators itself only holds rows
+    from when daily scanning began).
+
+    For a target day D the indicators are computed on the OHLCV window from the
+    ticker's earliest stored bar THROUGH D (so long-window MAs and the
+    cumulative OBV / A-D line are correct as of D, not just a fixed lookback).
+    O(days-in-range) compute calls; use `progress(done, total)` for a bar.
+
+    Returns [{"ticker", "as_of_date", <indicator fields...>}, ...] oldest first;
+    days whose compute errors (e.g. too little data) are skipped.
+    """
+    ohlcv = storage.get_price_history_ohlcv_range(ticker, None, end_date)
+    if not ohlcv:
+        return []
+    df = pd.DataFrame(ohlcv).rename(columns={
+        "open": "Open", "high": "High", "low": "Low",
+        "close": "Close", "adj_close": "Adj Close", "volume": "Volume",
+    })
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.set_index("date").sort_index()
+    dates = [d.date().isoformat() for d in df.index]
+    lo = start_date or dates[0]
+    hi = end_date or dates[-1]
+    idxs = [i for i, d in enumerate(dates) if lo <= d <= hi]
+    total = len(idxs)
+    out: list[dict] = []
+    for n_done, i in enumerate(idxs):
+        fields = _compute_all_indicators(ticker, df.iloc[: i + 1])
+        if "error" not in fields:
+            fields.pop("_as_of_date", None)
+            out.append({"ticker": ticker, "as_of_date": dates[i], **fields})
+        if progress and (n_done % 25 == 0 or n_done == total - 1):
+            progress(n_done + 1, total)
+    return out
 
 
 def refetch_unfinalized(log=print) -> int:
@@ -1010,27 +1496,36 @@ def _refetch_single_batch(tickers: list[str], log=print) -> None:
     expected_date = today_str if is_final_session else (
         get_last_trading_day_before_today() or today_str
     )
-    _start = (today_et - timedelta(days=3 * 365 + 10)).isoformat()
+    # Must match fetch_and_store_bulk's window -- this function re-fetches
+    # individual tickers (unfinalized/stale/missing-days) and writes to the
+    # SAME price_history/tech_indicators rows; a shorter window here would
+    # silently truncate a ticker's history back down on its next refetch.
+    _start = (today_et - timedelta(days=10 * 365 + 10)).isoformat()
     _end   = (today_et + timedelta(days=1)).isoformat()
 
     for i in range(0, len(tickers), _BATCH_SIZE):
         batch = tickers[i: i + _BATCH_SIZE]
         try:
-            raw = yf.download(
-                tickers=batch,
-                start=_start,
-                end=_end,
-                group_by="ticker",
-                auto_adjust=False,
-                threads=False,
-                progress=False,
-                session=YF_SESSION,
-            )
+            with YF_DL_LOCK:  # see yf_session.py -- concurrent downloads cross-contaminate
+                raw = yf.download(
+                    tickers=batch,
+                    start=_start,
+                    end=_end,
+                    group_by="ticker",
+                    auto_adjust=False,
+                    threads=False,
+                    progress=False,
+                    session=YF_SESSION,
+                )
         except Exception as e:
             log(f"  [tech] Re-fetch batch failed: {e}")
             continue
 
         is_multi = isinstance(raw.columns, pd.MultiIndex)
+        _max_dates = storage.get_price_history_max_dates(batch)
+        _stored_closes = storage.get_price_history_close_at(list(_max_dates.items()))
+        _stored_adjs = storage.get_price_history_adj_close_at(list(_max_dates.items()))
+        _depth_updates: dict[str, str] = {}
         for ticker in batch:
             try:
                 if is_multi:
@@ -1049,7 +1544,27 @@ def _refetch_single_batch(tickers: list[str], log=print) -> None:
                 as_of = fields.pop("_as_of_date", today_str)
                 row_is_final = is_final_session and (as_of >= expected_date)
                 storage.save_tech_indicators(ticker, as_of, fields, row_is_final)
-                storage.save_price_history(ticker, _extract_price_rows(df))
+
+                _last_stored = _max_dates.get(ticker)
+                _since = None
+                if not _price_history_needs_full_reupload(
+                    _last_stored, _stored_closes.get((ticker, _last_stored)), df,
+                    _stored_adjs.get((ticker, _last_stored)),
+                ):
+                    _since = (pd.Timestamp(_last_stored) - pd.Timedelta(days=10)).date().isoformat()
+                storage.save_price_history(ticker, _extract_price_rows(df, since=_since))
                 storage.mark_tech_finalized(ticker, as_of)
+
+                # Only record depth-confirmation when the FULL returned range
+                # was actually written (_since is None) -- a tail-only write
+                # doesn't establish full depth for a ticker that didn't
+                # already have it, and this always downloads the full 10y
+                # window regardless of which write path was taken.
+                if _since is None:
+                    _valid_dates = df.dropna(subset=["Close"]).index
+                    if len(_valid_dates):
+                        _depth_updates[ticker] = _valid_dates.min().date().isoformat()
             except Exception as e:
                 log(f"  [tech] Re-fetch compute error for {ticker}: {e}")
+
+        storage.save_ticker_history_depth(_depth_updates)

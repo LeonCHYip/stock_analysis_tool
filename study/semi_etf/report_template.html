@@ -1,0 +1,610 @@
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Semiconductor ETFs, 1994–2026</title>
+<meta name="description" content="Performance, drawdowns, relative performance and leverage decay across semiconductor ETFs, the PHLX index back to 1994, memory and equipment baskets.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+:root {
+  color-scheme: light;
+  --ground: #eff2f5;
+  --surface: #fbfcfd;
+  --ink: #0f1419;
+  --ink-2: #47505c;
+  --muted: #737c88;
+  --rule: #dce1e7;
+  --axis: #bec5ce;
+  --accent: #1c5cab;
+  --bh: #2a78d6;
+  --rc: #eb6834;
+  --s3: #1baf7a;
+  --s4: #eda100;
+  --trig: #d03b3b;
+  --up: #006300;
+  --down: #b3261e;
+  --pos: #2a78d6;
+  --neg: #d03b3b;
+  --mid: #e9ecf0;
+  --chip: #e3e8ee;
+  --tip-bg: #10151b;
+  --tip-ink: #f2f5f8;
+  --f-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ground: #0b0e12; --surface: #131820; --ink: #edf1f5; --ink-2: #abb3be; --muted: #838c97;
+    --rule: #242b34; --axis: #3a434e; --accent: #6da7ec; --bh: #3987e5; --rc: #d95926; --s3: #199e70;
+    --s4: #c98500; --trig: #e66767; --up: #3dbb3d; --down: #f07a73; --pos: #3987e5; --neg: #e66767;
+    --mid: #262d36; --chip: #1f2630; --tip-bg: #edf1f5; --tip-ink: #0f1419;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #0b0e12; --surface: #131820; --ink: #edf1f5; --ink-2: #abb3be; --muted: #838c97;
+  --rule: #242b34; --axis: #3a434e; --accent: #6da7ec; --bh: #3987e5; --rc: #d95926; --s3: #199e70;
+  --s4: #c98500; --trig: #e66767; --up: #3dbb3d; --down: #f07a73; --pos: #3987e5; --neg: #e66767;
+  --mid: #262d36; --chip: #1f2630; --tip-bg: #edf1f5; --tip-ink: #0f1419;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 16px/1.6 var(--f-body); }
+.wrap { max-width: 1120px; margin: 0 auto; padding-inline: 20px; padding-block: 44px 96px; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1, h2, h3 { font-family: var(--f-display); text-wrap: balance; margin: 0; letter-spacing: -0.005em; }
+h1 { font-size: clamp(2.1rem, 5vw, 3.4rem); line-height: 1.04; font-weight: 700; max-width: 18ch; }
+h2 { font-size: clamp(1.5rem, 3vw, 2rem); line-height: 1.15; font-weight: 600; }
+h3 { font-size: 1.12rem; font-weight: 600; }
+p { margin: 0; max-width: 68ch; }
+.eyebrow, .label { font-family: var(--f-mono); font-size: 0.74rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.num, td.n, .mono { font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+.up { color: var(--up); } .down { color: var(--down); }
+.muted { color: var(--muted); }
+
+/* masthead */
+.mast { display: grid; gap: 18px; padding-bottom: 28px; }
+.lede { font-size: 1.14rem; color: var(--ink-2); max-width: 64ch; }
+.lede strong { color: var(--ink); }
+.fired { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; font-family: var(--f-mono); font-size: 0.86rem; padding: 10px 14px; border: 1px solid var(--trig); border-radius: 4px; background: color-mix(in oklab, var(--trig) 7%, var(--surface)); width: fit-content; max-width: 100%; }
+.fired b { color: var(--trig); font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; font-size: 0.74rem; }
+
+.panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 18px 18px 14px; }
+.hero-cap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 20px; align-items: baseline; margin-bottom: 6px; }
+.hero-cap p { font-size: 0.92rem; color: var(--ink-2); }
+
+/* verdict figures */
+.figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin-top: 34px; border-top: 2px solid var(--ink); }
+.fig { padding: 16px 20px 4px 0; display: grid; gap: 6px; align-content: start; }
+.fig + .fig { padding-left: 20px; border-left: 1px solid var(--rule); }
+.fig .big { font-family: var(--f-display); font-weight: 600; font-size: clamp(1.9rem, 4vw, 2.6rem); line-height: 1; font-variant-numeric: tabular-nums; }
+.fig .big small { font-size: 0.5em; color: var(--muted); font-weight: 500; }
+.fig p { font-size: 0.93rem; color: var(--ink-2); }
+@media (max-width: 760px) {
+  .figs { grid-template-columns: 1fr; }
+  .fig + .fig { padding-left: 0; border-left: 0; border-top: 1px solid var(--rule); }
+}
+
+section { margin-top: 72px; display: grid; gap: 16px; }
+.sec-head { display: grid; gap: 8px; }
+.sec-head p { color: var(--ink-2); }
+.controls { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--axis); border-radius: 4px; overflow: hidden; }
+.seg button { font: 500 0.82rem var(--f-body); color: var(--ink-2); background: var(--surface); border: 0; padding: 6px 11px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--axis); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
+.seg button:hover:not([aria-pressed="true"]) { background: var(--mid); }
+.ctl { display: inline-flex; gap: 8px; align-items: center; }
+select { font: 500 0.82rem var(--f-body); color: var(--ink); background: var(--surface); border: 1px solid var(--axis); border-radius: 4px; padding: 5px 8px; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 0.84rem; color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+.sw.line { height: 3px; border-radius: 2px; width: 16px; }
+
+.chart { width: 100%; position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { font-family: var(--f-mono); font-size: 11px; fill: var(--muted); }
+.grid line { stroke: var(--rule); stroke-width: 1; }
+.baseline { stroke: var(--axis); stroke-width: 1; }
+
+.multiples { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 860px) { .multiples { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.mult { display: grid; gap: 4px; }
+.mult h3 { font-size: 0.98rem; }
+.mult .foot { font-size: 0.8rem; color: var(--muted); line-height: 1.45; }
+
+.two { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 18px; align-items: start; }
+@media (max-width: 900px) { .two { grid-template-columns: 1fr; } }
+
+.tbl-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 0.88rem; }
+th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font-family: var(--f-mono); font-weight: 500; font-size: 0.7rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+td.n, th.n { text-align: right; white-space: nowrap; }
+tr.hold td { font-weight: 600; }
+tr.grp td { background: var(--mid); font-family: var(--f-mono); font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); padding-block: 5px; }
+
+.heat-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+@media (max-width: 900px) { .heat-grid { grid-template-columns: 1fr; } }
+.heat { border-collapse: separate; border-spacing: 2px; font-size: 0.78rem; }
+.heat th { text-align: center; padding: 3px 2px; font-size: 0.64rem; border: 0; }
+.heat th.row { text-align: right; padding-right: 8px; text-transform: none; vertical-align: middle; }
+.heat td { text-align: center; padding: 6px 2px; border: 0; border-radius: 2px; font-family: var(--f-mono); font-variant-numeric: tabular-nums; cursor: default; min-width: 40px; }
+.heat tr.is-rule th.row { color: var(--trig); }
+.heat tr.is-rule td { box-shadow: inset 0 0 0 1.5px var(--trig); }
+.scale { display: flex; align-items: center; gap: 8px; font-size: 0.78rem; color: var(--muted); font-family: var(--f-mono); }
+.scale i { width: 160px; height: 10px; border-radius: 2px; background: linear-gradient(90deg, var(--neg), var(--mid), var(--pos)); }
+
+.chip { display: inline-block; font-family: var(--f-mono); font-size: 0.7rem; padding: 1px 7px; border-radius: 3px; background: var(--chip); color: var(--ink-2); white-space: nowrap; }
+.chip.flip { background: color-mix(in oklab, var(--trig) 16%, var(--surface)); color: var(--down); }
+.chip.hold { background: color-mix(in oklab, var(--bh) 16%, var(--surface)); color: var(--accent); }
+.earn { display: block; font-family: var(--f-mono); font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
+.cat-note { font-size: 0.84rem; color: var(--ink-2); }
+td.why { min-width: 280px; max-width: 460px; }
+
+.note { font-size: 0.9rem; color: var(--ink-2); border-left: 3px solid var(--axis); padding: 2px 0 2px 14px; max-width: 72ch; }
+.profile { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0; border-top: 1px solid var(--rule); }
+.profile div { padding: 10px 14px 10px 0; border-bottom: 1px solid var(--rule); }
+.profile .v { font-family: var(--f-mono); font-size: 1.02rem; }
+ol.method, ul.src { margin: 0; padding-left: 20px; display: grid; gap: 8px; max-width: 76ch; color: var(--ink-2); font-size: 0.93rem; }
+ul.src { font-size: 0.86rem; }
+
+.tip { position: fixed; z-index: 10; pointer-events: none; background: var(--tip-bg); color: var(--tip-ink); font: 0.78rem/1.45 var(--f-mono); padding: 7px 9px; border-radius: 4px; max-width: 300px; box-shadow: 0 4px 16px rgb(0 0 0 / 0.18); }
+.tip b { font-weight: 500; }
+footer { margin-top: 80px; padding-top: 18px; border-top: 1px solid var(--rule); font-size: 0.82rem; color: var(--muted); }
+:root { --s5: #e87ba4; --s6: #008300; --s7: #4a3aa7; --s8: #e34948; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767; } }
+:root[data-theme="dark"] { --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767; }
+td.cell { text-align: right; font-family: var(--f-mono); font-variant-numeric: tabular-nums; font-size: 0.8rem; padding: 5px 7px; border-bottom: 2px solid var(--surface); }
+td.tk { font-family: var(--f-mono); font-weight: 500; white-space: nowrap; }
+td .sub { display: block; font-family: var(--f-body); font-size: 0.74rem; color: var(--muted); font-weight: 400; }
+.scroll-y { max-height: 620px; overflow: auto; }
+.scroll-y thead th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.flag { font-family: var(--f-mono); font-size: 0.68rem; color: var(--muted); }
+.next { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.next .panel h3 { margin-bottom: 6px; }
+.next .panel p { font-size: 0.9rem; color: var(--ink-2); }
+</style>
+
+<div class="wrap">
+  <header class="mast">
+    <div class="eyebrow">Semiconductor cycle research · part 1 of 5 · daily closes to <span id="asof"></span></div>
+    <h1>Semiconductor ETFs, 1994–2026</h1>
+    <p class="lede"><strong>The long run paid, but only if you could sit through 85% losses.</strong> The PHLX Semiconductor index (spliced with SOXX for dividends) compounded 16.7% a year over 32 years against the S&amp;P 500's 11.1%. It also took <strong>17.7 years</strong> to get back to its March 2000 peak. Leverage did fine in the 2010–2026 bull run (SOXL 40% a year), but rebuilt over the full history a daily 3× fund is <strong>still 99% below its 2000 high</strong>. Within the sector, the biggest names won: equal-weight XSD has lagged SMH by 41% since 2006, while memory and equipment beat the broad ETFs.</p>
+  </header>
+
+  <div class="figs">
+    <div class="fig">
+      <span class="label">^SOX, March 2000 peak to new high</span>
+      <div class="big">17.7 <small>years</small></div>
+      <p>A −87% price drawdown, bottoming in November 2008. With dividends (spliced into SOXX from 2001) it was −86% and recovered in May 2017. No other ≥20% drawdown since 1994 took more than two years to recover.</p>
+    </div>
+    <div class="fig">
+      <span class="label">$1 in a daily 3× fund, May 1994</span>
+      <div class="big">$0.35 <small>vs $148 at 1×</small></div>
+      <p>Synthetic 3× (calibrated to match SOXL's 2010–26 return almost exactly). It lost 99.9994% from 2000 to 2008 and has never recovered. The real SOXL launched in 2010, after the bottom, which is why its 40% CAGR looks so good.</p>
+    </div>
+    <div class="fig">
+      <span class="label">Below the 200-day, 2010–2026</span>
+      <div class="big">+44% <small>vs +20% / yr above</small></div>
+      <p>Since 2010, semis compounded <em>faster</em> while below their 200-day average than above it. Before 2010 the opposite held (−17% vs +10% in 2000–09). A trend filter that protected in the dot-com bust has cost money ever since.</p>
+    </div>
+  </div>
+
+  <section id="universe">
+    <div class="sec-head">
+      <span class="eyebrow">1 · Universe</span>
+      <h2>What's in the study, and how much history each has</h2>
+      <p>History length decides what each series can answer. Only ^SOX goes back past the dot-com cycle. Only USD and SSG are real leveraged funds that lived through 2008. The four memory ETFs are under seven months old, so a synthetic basket of MU, SK Hynix and Samsung (from 2003) stands in for them.</p>
+    </div>
+    <div class="controls"><div class="ctl"><span class="label">Window</span><select id="pf-win"></select></div>
+      <div class="ctl"><span class="label">Sort</span><div class="seg" id="pf-sort"></div></div></div>
+    <div class="panel tbl-wrap scroll-y"><table id="pf-table"></table></div>
+    <p class="note">CAGR, volatility and Sharpe are annualised from daily returns. Sharpe and Sortino are measured over the 3-month T-bill. In fixed windows, only tickers that traded for the whole window appear. Series under a year old show total return, not CAGR <span class="flag">(TOTAL)</span>, because annualising 4 months of a memory boom gives absurd numbers. Korean and Japanese stocks are in USD at the FRED daily exchange rate.</p>
+  </section>
+
+  <section id="growth">
+    <div class="sec-head">
+      <span class="eyebrow">2 · Performance</span>
+      <h2>Growth of $1</h2>
+      <p>Weekly closes, log scale, rebased to $1 at the first date in the window (or at launch, for funds that started later).</p>
+    </div>
+    <div class="controls">
+      <div class="ctl"><span class="label">Set</span><div class="seg" id="eq-set"></div></div>
+      <div class="ctl"><span class="label">From</span><div class="seg" id="eq-from"></div></div>
+    </div>
+    <div class="legend" id="eq-legend"></div>
+    <div class="panel"><div class="chart" id="equity"></div></div>
+  </section>
+
+  <section id="drawdowns">
+    <div class="sec-head">
+      <span class="eyebrow">3 · Drawdown &amp; recovery</span>
+      <h2>Every big drawdown and how long it took to recover</h2>
+      <p>Peak to trough to a new closing high. Thresholds: 20% for 1× series, 40% for leveraged ones. The 2026 drawdown (June 22 to July 29, ^SOX −29%) has not yet recovered.</p>
+    </div>
+    <div class="controls"><div class="ctl"><span class="label">Series</span><div class="seg" id="dd-tk"></div></div></div>
+    <div class="panel tbl-wrap"><table id="dd-table"></table></div>
+  </section>
+
+  <section id="years">
+    <div class="sec-head">
+      <span class="eyebrow">4 · Year by year</span>
+      <h2>Calendar-year returns</h2>
+      <p>Launch years under 120 sessions are left blank. Colour is clamped at ±80% so 1× series stay readable next to 3× ones. Hover a cell for the value.</p>
+    </div>
+    <div class="panel tbl-wrap scroll-y"><table id="yr-table"></table></div>
+    <div class="scale"><span>−80%</span><i></i><span>+80%</span></div>
+  </section>
+
+  <section id="rolling">
+    <div class="sec-head">
+      <span class="eyebrow">5 · Entry-date luck</span>
+      <h2>Rolling 3-year CAGR</h2>
+      <p>Every 3-year holding period in each series' history. The thin line spans the 5th–95th percentile, the bar the 25th–75th, the dot the median. A single full-period CAGR hides how much depends on when you start.</p>
+    </div>
+    <div class="panel"><div class="chart" id="roll3"></div></div>
+    <div class="panel tbl-wrap"><table id="roll3-table"></table></div>
+  </section>
+
+  <section id="relative">
+    <div class="sec-head">
+      <span class="eyebrow">6 · Relative performance</span>
+      <h2>Which slice of the sector led</h2>
+      <p>Each pair over its full common history. Correlation and beta use weekly returns, because the Asian legs close 14 hours before the US. Capture ratios use monthly returns: 1.10 down-capture means A fell 10% more than B in B's down months.</p>
+    </div>
+    <div class="panel tbl-wrap"><table id="pair-table"></table></div>
+    <div class="controls"><div class="ctl"><label class="label" for="rel-pair">Pair</label><select id="rel-pair"></select></div></div>
+    <div class="panel">
+      <div class="hero-cap"><span class="label" id="rel-cap"></span></div>
+      <div class="chart" id="rel-chart"></div>
+    </div>
+    <div class="sec-head" style="margin-top:14px">
+      <h3>Pairs split by trend state</h3>
+      <p>Annualised returns on days when the semis index closed the <em>prior</em> session above / below its 200-day average.</p>
+    </div>
+    <div class="panel tbl-wrap"><table id="reg-table"></table></div>
+  </section>
+
+  <section id="trend">
+    <div class="sec-head">
+      <span class="eyebrow">7 · A regime change</span>
+      <h2>"Below the 200-day" stopped meaning danger after 2010</h2>
+      <p>The semis index's own return, split by the prior close's trend state, era by era. Before 2010, the below-200d days lost money. Since then they've been the best days to own semis. These are still fat-tailed returns: they're bigger, but far more volatile. Part 5 (signals) will need to test whether this is the post-2009 "buy the dip" regime or just a short sample.</p>
+    </div>
+    <div class="panel tbl-wrap"><table id="era-table"></table></div>
+    <p class="note">An earlier version of this split used the same day's close to set the state. That sorts each crossing day by its own move (+2.7% average on up-crosses, −2.5% on down-crosses), and it made the 200-day look like a strong filter in every era. The one-day lag removes that look-ahead.</p>
+  </section>
+
+  <section id="leverage">
+    <div class="sec-head">
+      <span class="eyebrow">8 · Leverage</span>
+      <h2>Volatility decay, measured</h2>
+      <p>A daily-rebalanced 3× fund's log return is about 3× the index's minus <strong>3σ²</strong> a year, minus costs. Each dot is a rolling year. The x-axis is the index's realised volatility and the y-axis is how far 3× fell short of three times the index's log return. The curve is the theory.</p>
+    </div>
+    <div class="legend"><span><i class="sw" style="background:var(--bh)"></i>Real SOXL, 2011–2026</span><span><i class="sw" style="background:var(--rc)"></i>3× synthetic, 1995–2026</span><span><i class="sw line" style="background:var(--ink-2)"></i>Theory: −3σ² − costs</span></div>
+    <div class="panel"><div class="chart" id="decay"></div></div>
+    <p class="note" id="fit-note"></p>
+    <div class="next">
+      <div class="panel tbl-wrap"><h3 style="margin-bottom:8px">What the index must return for 3× to pay</h3><table id="be-table"></table></div>
+      <div class="panel tbl-wrap"><h3 style="margin-bottom:8px">Real SOXL vs 1×, by the year's volatility</h3><table id="vol-table"></table></div>
+    </div>
+    <div class="sec-head" style="margin-top:14px">
+      <h3>Synthetic vs real, by year</h3>
+      <p id="cal-note"></p>
+    </div>
+    <div class="controls"><div class="ctl"><span class="label">Fund</span><div class="seg" id="tr-fund"></div></div></div>
+    <div class="panel tbl-wrap"><table id="tr-table"></table></div>
+  </section>
+
+  <section id="method">
+    <div class="sec-head">
+      <span class="eyebrow">Method &amp; caveats</span>
+      <h2>How this was measured</h2>
+    </div>
+    <ol class="method">
+      <li><strong>Prices.</strong> Yahoo Finance daily bars, split- and dividend-adjusted, full history. ^SOX is a price index: it carries no dividends and understates total return by roughly 1% a year. <span class="mono">SEMI</span> splices ^SOX up to SOXX's launch (July 2001) and SOXX's total return after it. SOXX and SOXL have tracked the same ICE index since 2021.</li>
+      <li><strong>Data fixes.</strong> Yahoo's adjusted SK Hynix closes are negative before 2003, an artefact of the 2003 capital reduction, so Hynix starts on 2 Jan 2003. Zero-volume holiday filler bars on Korean and Japanese listings were dropped. Asian returns are compounded into the US session on or after their date.</li>
+      <li><strong>Baskets.</strong> MEM is MU / SK Hynix / Samsung and EQUIP is ASML / LRCX / AMAT / KLAC. Both are equal-weight and rebalanced daily, and start only once every member trades.</li>
+      <li><strong>Synthetic leverage.</strong> L × the SEMI daily return, minus (L−1) × the 3-month T-bill, minus a fixed annual cost. The cost (2.5%) was chosen so the synthetic 3× matches SOXL's 2010–2026 CAGR. It then tracks SOXL with 0.997 daily correlation and 7% tracking error. Before 2010 it is an estimate: real funds might have closed, reset or changed index in a 99.99% drawdown.</li>
+      <li><strong>Survivorship.</strong> Every fund here still exists. Leveraged semis ETFs that closed are not included, so the leveraged picture is if anything flattering.</li>
+      <li><strong>Not included yet.</strong> Expense-ratio comparison, taxes and trading costs. Regime-conditioned statistics beyond the 200-day split, and the cycle indicators, are parts 3–4.</li>
+    </ol>
+    <p class="note">A historical study, not investment advice. Code and CSVs live in <span class="mono">study/semi_etf/</span>.</p>
+  </section>
+
+  <section id="next">
+    <div class="sec-head"><span class="eyebrow">Still to come</span><h2>Parts 3–5</h2></div>
+    <div class="next">
+      <div class="panel"><h3>3 · Regimes</h3><p>Bull/bear, volatility terciles, USREC recessions (only 3 since 1994, so case studies), rates, and a semis-cycle regime from FRED semiconductor production YoY.</p></div>
+      <div class="panel"><h3>4 · Cycle indicators</h3><p>FRED semis production, utilisation and PPI, the orders/inventory/shipments ratio, and hand-entered SIA sales, Korean chip exports and TSMC monthly revenue. All lagged to their release dates.</p></div>
+      <div class="panel"><h3>5 · Signals</h3><p>Trend, relative strength, drawdown and volatility rules, tested walk-forward on SEMI before SOXL, with costs, against the regime change found in section 7.</p></div>
+    </div>
+  </section>
+
+  <footer>Built from <span class="mono">study/semi_etf/</span>: fetch.py → perf.py → relative.py → leverage.py → report.py.</footer>
+</div>
+<div class="tip" id="tip" hidden></div>
+
+<script>
+const DATA = /*__DATA__*/null;
+
+/* ---------- helpers ---------- */
+const $ = (s) => document.querySelector(s);
+const MINUS = "−";
+const pct = (v, d = 1, sign = false) => (v == null || Number.isNaN(v)) ? "—" : (v > 0 && sign ? "+" : v < 0 ? MINUS : "") + Math.abs(v * 100).toFixed(d) + "%";
+const num = (v, d = 2) => (v == null || Number.isNaN(v)) ? "—" : (v < 0 ? MINUS : "") + Math.abs(v).toFixed(d);
+const cls = (v) => (v == null ? "" : v > 0 ? "up" : v < 0 ? "down" : "");
+const yrsTxt = (days) => days == null ? "not yet" : days < 365 ? `${Math.round(days / 30.4)} mo` : `${(days / 365.25).toFixed(1)} yr`;
+const fmtDate = (s) => s ? new Date(s.slice(0, 10) + "T12:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "—";
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const tip = $("#tip");
+function showTip(e, html) {
+  tip.innerHTML = html; tip.hidden = false;
+  const r = tip.getBoundingClientRect();
+  let x = e.clientX + 14, y = e.clientY + 14;
+  if (x + r.width > innerWidth - 8) x = e.clientX - r.width - 14;
+  if (y + r.height > innerHeight - 8) y = e.clientY - r.height - 14;
+  tip.style.left = Math.max(8, x) + "px"; tip.style.top = Math.max(8, y) + "px";
+}
+const hideTip = () => { tip.hidden = true; };
+function seg(id, options, get, set) {
+  const el = document.getElementById(id);
+  el.innerHTML = options.map(([v, l]) => `<button type="button" data-v="${v}">${l}</button>`).join("");
+  const sync = () => el.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === String(get()))));
+  el.addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; set(b.dataset.v); sync(); });
+  sync();
+}
+const heatBg = (v, clamp) => {
+  if (v == null) return "transparent";
+  const p = Math.min(1, Math.abs(v) / clamp);
+  return `color-mix(in oklab, var(${v >= 0 ? "--pos" : "--neg"}) ${Math.round(p * 85)}%, var(--mid))`;
+};
+const heatInk = (v, clamp) => v != null && Math.abs(v) / clamp > 0.6 ? "#fff" : "var(--ink)";
+
+const NAME = {
+  SOX: "PHLX Semiconductor index (price)", SEMI: "^SOX → SOXX spliced, total return", SMH: "VanEck, cap-weighted", SOXX: "iShares, capped",
+  SOXQ: "Invesco PHLX", XSD: "SPDR, equal-weight", PSI: "Invesco dynamic (factor)", FTXL: "First Trust Nasdaq",
+  SOXL: "Direxion 3× long", SOXS: "Direxion 3× short", USD: "ProShares 2× long", SSG: "ProShares 2× short",
+  SYN3X: "Synthetic 3× on SEMI", SYN2X: "Synthetic 2× on SEMI", "SYN-3X": "Synthetic −3× on SEMI",
+  DRAM: "Roundhill Memory", HBMX: "Tuttle memory stack", RAM: "2× long DRAM ETF", RAMZ: "2× inverse DRAM ETF",
+  MEM: "MU / Hynix / Samsung, equal-wt", EQUIP: "ASML / LRCX / AMAT / KLAC, equal-wt",
+  EWY: "MSCI South Korea", EWT: "MSCI Taiwan", EWJ: "MSCI Japan", TEL: "Tokyo Electron (USD)", ADVANTEST: "Advantest (USD)",
+  HYNIX: "SK Hynix (USD)", SAMSUNG: "Samsung Electronics (USD)", SPX: "S&P 500 price index",
+};
+$("#asof").textContent = fmtDate(DATA.asof);
+
+/* ---------- 1 · performance table ---------- */
+const WINS = [...new Set(DATA.perf.map((r) => r.window))];
+const S = { win: WINS[0], sort: "group", set: "core", from: "y2010", dd: "SOX", pair: "XSD vs SMH", fund: "SOXL" };
+$("#pf-win").innerHTML = WINS.map((w) => `<option>${esc(w)}</option>`).join("");
+$("#pf-win").addEventListener("change", (e) => { S.win = e.target.value; renderPerf(); });
+function renderPerf() {
+  let rows = DATA.perf.filter((r) => r.window === S.win);
+  const short = (r) => r.years < 1;
+  if (S.sort !== "group") rows = rows.slice().sort((a, b) => (b[S.sort] ?? -9) - (a[S.sort] ?? -9));
+  let last = null, body = "";
+  rows.forEach((r) => {
+    if (S.sort === "group" && r.group !== last) { body += `<tr class="grp"><td colspan="10">${r.group}</td></tr>`; last = r.group; }
+    const c = short(r) ? `${pct(r.total, 0, true)} <span class="flag">TOTAL</span>` : pct(r.cagr, 1, true);
+    body += `<tr><td class="tk">${esc(r.ticker)}<span class="sub">${esc(NAME[r.ticker] || "")}</span></td>
+      <td class="n mono">${r.start.slice(0, 7)}</td>
+      <td class="n ${cls(short(r) ? r.total : r.cagr)}">${c}</td><td class="n">${pct(r.vol, 0)}</td><td class="n">${num(r.sharpe)}</td>
+      <td class="n down">${pct(r.maxdd, 0)}</td><td class="n">${r.maxdd < -0.999 ? "never" : yrsTxt(r.recover_days)}</td>
+      <td class="n">${num(r.calmar)}</td><td class="n">${pct(r.ulcer, 0)}</td><td class="n ${r.current_dd < -0.2 ? "down" : "muted"}">${pct(r.current_dd, 0)}</td></tr>`;
+  });
+  $("#pf-table").innerHTML = `<thead><tr><th>Ticker</th><th class="n">From</th><th class="n">CAGR</th><th class="n">Vol</th><th class="n">Sharpe</th><th class="n">Max DD</th><th class="n">Trough → recovered</th><th class="n">Calmar</th><th class="n">Ulcer</th><th class="n">Now vs peak</th></tr></thead><tbody>${body}</tbody>`;
+}
+seg("pf-sort", [["group", "Group"], ["cagr", "CAGR"], ["sharpe", "Sharpe"], ["maxdd", "Max DD"]], () => S.sort, (v) => { S.sort = v; renderPerf(); });
+
+/* ---------- 2 · growth chart ---------- */
+const SETS = {
+  core: { lab: "Core ETFs", s: ["SMH", "SOXX", "XSD", "PSI", "FTXL", "SPY"] },
+  lev: { lab: "Leverage", s: ["SEMI", "SYN3X", "SOXL", "USD", "QQQ"] },
+  slice: { lab: "Slices", s: ["SMH", "MEM", "EQUIP", "EWY", "EWT"] },
+  names: { lab: "Names", s: ["NVDA", "TSM", "MU", "HYNIX", "SAMSUNG", "ASML"] },
+  memory: { lab: "Memory ETFs", s: ["DRAM", "HBMX", "RAM", "RAMZ", "MEM", "SMH"] },
+};
+const COLORS = ["--bh", "--rc", "--s3", "--s4", "--s5", "--s6"];
+const FROM = { all: "1994", y2000: "2000-03-10", y2010: "2010-03-12", y2020: "2020-01-01", y2026: "2026-01-01" };
+function lineChart(el, o) {
+  const W = Math.max(320, el.clientWidth || 800), H = o.height, narrow = W < 620;
+  const m = { t: 10, r: narrow ? 14 : 120, b: 30, l: 56 };
+  const n = o.dates.length, iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const X = (i) => m.l + (i / Math.max(1, n - 1)) * iw;
+  const vals = o.series.flatMap((s) => s.values).filter((v) => v != null && (o.log ? v > 0 : true));
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (!o.log) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); const p = (hi - lo) * 0.06; lo -= p; hi += p; }
+  else { lo *= 0.85; hi *= 1.15; }
+  const T = o.log ? Math.log : (v) => v;
+  const Y = (v) => m.t + (1 - (T(v) - T(lo)) / (T(hi) - T(lo))) * ih;
+  let ticks;
+  if (o.log) {
+    ticks = []; for (let e = -6; e <= 6; e++) for (const k of [1, 3]) { const v = k * 10 ** e; if (v >= lo && v <= hi) ticks.push(v); }
+    if (ticks.length > 8) ticks = ticks.filter((v) => String(v).replace(/[0.]/g, "")[0] === "1");
+  } else {
+    const step = [0.1, 0.2, 0.25, 0.5, 1, 2, 5].find((s) => (hi - lo) / s <= 7) || 10;
+    ticks = []; for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) ticks.push(+v.toFixed(4));
+  }
+  let g = `<g class="grid">` + ticks.map((v) => `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}"/>`).join("") + `</g>`;
+  let t = ticks.map((v) => `<text x="${m.l - 8}" y="${Y(v) + 4}" text-anchor="end">${o.yFmt(v)}</text>`).join("");
+  const y0 = +o.dates[0].slice(0, 4), y1 = +o.dates[n - 1].slice(0, 4), span = y1 - y0;
+  const every = span > 24 ? 4 : span > 12 ? 2 : 1;
+  let lastX = -1e9;
+  o.dates.forEach((d, i) => {
+    if (i === 0 || d.slice(0, 4) === o.dates[i - 1].slice(0, 4)) return;
+    const y = +d.slice(0, 4); if (y % every) return;
+    const x = X(i); if (x - lastX < 40) return; lastX = x;
+    t += `<line class="baseline" x1="${x}" x2="${x}" y1="${H - m.b}" y2="${H - m.b + 4}"/><text x="${x}" y="${H - m.b + 16}" text-anchor="middle">${y}</text>`;
+  });
+  if (n < 80 && span < 1) o.dates.forEach((d, i) => { if (i && d.slice(5, 7) !== o.dates[i - 1].slice(5, 7)) t += `<text x="${X(i)}" y="${H - m.b + 16}" text-anchor="middle">${d.slice(5, 7)}</text>`; });
+  const zero = o.log ? "" : `<line class="baseline" x1="${m.l}" x2="${W - m.r}" y1="${Y(0)}" y2="${Y(0)}"/>`;
+  const path = (s) => { let d = "", pen = false; s.values.forEach((v, i) => { if (v == null || (o.log && v <= 0)) { pen = false; return; } d += (pen ? "L" : "M") + X(i).toFixed(1) + "," + Y(v).toFixed(1); pen = true; }); return d; };
+  const paths = o.series.map((s) => `<path d="${path(s)}" style="fill:none;stroke:var(${s.color});stroke-width:${s.width || 2};stroke-linejoin:round"/>`).join("");
+  let ends = "";
+  if (!narrow && o.endLabels) {
+    const items = o.series.map((s) => { let i = n - 1; while (i >= 0 && s.values[i] == null) i--; return { s, i, y: i >= 0 ? Y(s.values[i]) : null }; }).filter((x) => x.y != null).sort((a, b) => a.y - b.y);
+    for (let k = 1; k < items.length; k++) if (items[k].y - items[k - 1].y < 15) items[k].y = items[k - 1].y + 15;
+    items.forEach(({ s, i, y }) => {
+      ends += `<circle cx="${X(i)}" cy="${Y(s.values[i])}" r="3.5" style="fill:var(${s.color});stroke:var(--surface);stroke-width:2"/>`;
+      ends += `<text x="${X(n - 1) + 10}" y="${y + 4}" style="fill:var(--ink);font-size:11.5px">${esc(s.short)} ${o.yFmt(s.values[i], true)}</text>`;
+    });
+  }
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(o.aria)}">${g}${zero}<line class="baseline" x1="${m.l}" x2="${W - m.r}" y1="${H - m.b}" y2="${H - m.b}"/>${t}${paths}${ends}
+    <g class="hover" style="display:none"><line y1="${m.t}" y2="${H - m.b}" style="stroke:var(--axis);stroke-width:1"/>${o.series.map((s) => `<circle r="4" style="fill:var(${s.color});stroke:var(--surface);stroke-width:2"/>`).join("")}</g>
+    <rect x="${m.l}" y="${m.t}" width="${iw}" height="${ih}" style="fill:transparent"/></svg>`;
+  const svg = el.querySelector("svg"), hov = svg.querySelector(".hover"), rect = svg.querySelector("rect");
+  rect.addEventListener("pointermove", (e) => {
+    const bb = svg.getBoundingClientRect(), px = (e.clientX - bb.left) * (W / bb.width);
+    const i = Math.max(0, Math.min(n - 1, Math.round(((px - m.l) / iw) * (n - 1))));
+    hov.style.display = ""; const ln = hov.querySelector("line"); ln.setAttribute("x1", X(i)); ln.setAttribute("x2", X(i));
+    hov.querySelectorAll("circle").forEach((c, k) => { const v = o.series[k].values[i]; c.style.display = v == null ? "none" : ""; if (v != null) { c.setAttribute("cx", X(i)); c.setAttribute("cy", Y(v)); } });
+    const rows = o.series.map((s) => s.values[i] == null ? "" : `<span style="color:var(${s.color})">■</span> ${esc(s.short)}: ${o.yFmt(s.values[i], true)}`).filter(Boolean).join("<br>");
+    showTip(e, `<b>${fmtDate(o.dates[i])}</b><br>${rows}`);
+  });
+  rect.addEventListener("pointerleave", () => { hov.style.display = "none"; hideTip(); });
+}
+function renderEquity() {
+  const set = SETS[S.set], E = DATA.equity;
+  const from = S.set === "memory" ? "2026-03-27" : FROM[S.from];
+  let i0 = E.dates.findIndex((d) => d >= from);
+  // trim leading weeks where none of the chosen series has data
+  while (i0 < E.dates.length && set.s.every((t) => E.series[t][i0] == null)) i0++;
+  const dates = E.dates.slice(i0);
+  const series = set.s.map((t, k) => {
+    const raw = E.series[t].slice(i0);
+    const b = raw.find((v) => v != null);
+    return { short: t, color: COLORS[k], values: raw.map((v) => v == null ? null : v / b) };
+  });
+  $("#eq-legend").innerHTML = series.map((s) => `<span><i class="sw line" style="background:var(${s.color})"></i>${esc(s.short)} <span class="muted">${esc(NAME[s.short] || "")}</span></span>`).join("");
+  const fmt = (v, end) => v >= 100 ? "$" + Math.round(v).toLocaleString("en-US") : v >= 1 ? "$" + v.toFixed(end ? 2 : 0) : "$" + (v >= 0.01 ? v.toFixed(2) : v.toPrecision(1));
+  lineChart($("#equity"), { dates, series, height: 420, log: true, endLabels: true, yFmt: fmt, aria: `Growth of $1: ${set.s.join(", ")}` });
+}
+seg("eq-set", Object.entries(SETS).map(([k, v]) => [k, v.lab]), () => S.set, (v) => { S.set = v; renderEquity(); });
+seg("eq-from", [["all", "1994"], ["y2000", "Mar 2000 peak"], ["y2010", "2010"], ["y2020", "2020"], ["y2026", "2026"]], () => S.from, (v) => { S.from = v; renderEquity(); });
+
+/* ---------- 3 · drawdowns ---------- */
+const DDT = [...new Set(DATA.dd.map((r) => r.ticker))];
+function renderDD() {
+  const rows = DATA.dd.filter((r) => r.ticker === S.dd);
+  $("#dd-table").innerHTML = `<thead><tr><th>Peak</th><th>Trough</th><th>Recovered</th><th class="n">Depth</th><th class="n">Peak → trough</th><th class="n">Trough → recovered</th><th class="n">Underwater</th></tr></thead><tbody>` +
+    rows.map((r) => `<tr><td class="mono">${fmtDate(r.peak)}</td><td class="mono">${fmtDate(r.trough)}</td><td class="mono">${r.recovered ? fmtDate(r.recovered) : '<span class="muted">not yet</span>'}</td>
+      <td class="n down" style="background:${heatBg(r.depth, 1)};color:${heatInk(r.depth, 1)}">${r.depth < -0.9999 ? "−99.99%" : pct(r.depth, 0)}</td><td class="n">${yrsTxt(r.days_down)}</td><td class="n">${yrsTxt(r.days_recover)}</td><td class="n">${yrsTxt(r.days_total)}</td></tr>`).join("") + `</tbody>`;
+}
+seg("dd-tk", DDT.map((t) => [t, t]), () => S.dd, (v) => { S.dd = v; renderDD(); });
+
+/* ---------- 4 · years ---------- */
+function renderYears() {
+  const Y = DATA.years, cols = Y.columns.slice(1);
+  const body = Y.data.slice().reverse().map((row) => `<tr><td class="mono">${row[0]}${row[0] === +DATA.asof.slice(0, 4) ? ' <span class="muted">YTD</span>' : ""}</td>` +
+    row.slice(1).map((v, k) => `<td class="cell" data-t="${cols[k]}" data-y="${row[0]}" data-v="${v ?? ""}" style="background:${heatBg(v, 0.8)};color:${heatInk(v, 0.8)}">${v == null ? "" : pct(v, 0)}</td>`).join("") + `</tr>`).join("");
+  $("#yr-table").innerHTML = `<thead><tr><th>Year</th>${cols.map((c) => `<th class="n">${c}</th>`).join("")}</tr></thead><tbody>${body}</tbody>`;
+}
+$("#yr-table").addEventListener("pointermove", (e) => { const td = e.target.closest("td[data-t]"); if (!td || td.dataset.v === "") return hideTip(); showTip(e, `<b>${td.dataset.t} · ${td.dataset.y}</b><br>${pct(+td.dataset.v, 1, true)}<br><span style="opacity:.7">${esc(NAME[td.dataset.t] || "")}</span>`); });
+$("#yr-table").addEventListener("pointerleave", hideTip);
+
+/* ---------- 5 · rolling 3y ---------- */
+function renderRoll() {
+  const R = DATA.rolling3y, el = $("#roll3");
+  const W = Math.max(320, el.clientWidth || 800), rowH = 30, m = { t: 26, r: 20, b: 8, l: 70 }, H = m.t + R.length * rowH + m.b;
+  const lo = -0.8, hi = 1.0, X = (v) => m.l + ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo)) * (W - m.l - m.r);
+  let s = `<g class="grid">` + [-0.8, -0.4, 0, 0.4, 0.8].map((v) => `<line x1="${X(v)}" x2="${X(v)}" y1="${m.t - 6}" y2="${H - m.b}"/>`).join("") + `</g>`;
+  s += [-0.8, -0.4, 0, 0.4, 0.8].map((v) => `<text x="${X(v)}" y="${m.t - 12}" text-anchor="middle">${pct(v, 0, true)}</text>`).join("");
+  s += `<line class="baseline" x1="${X(0)}" x2="${X(0)}" y1="${m.t - 6}" y2="${H - m.b}"/>`;
+  R.forEach((r, i) => {
+    const y = m.t + i * rowH + rowH / 2, c = ["SOXL", "SYN3X"].includes(r.ticker) ? "--rc" : ["SPY", "QQQ"].includes(r.ticker) ? "--muted" : "--bh";
+    s += `<g data-i="${i}"><rect x="0" y="${y - rowH / 2}" width="${W}" height="${rowH}" style="fill:transparent"/>
+      <text x="${m.l - 10}" y="${y + 4}" text-anchor="end" style="fill:var(--ink)">${r.ticker}</text>
+      <line x1="${X(r.p05)}" x2="${X(r.p95)}" y1="${y}" y2="${y}" style="stroke:var(${c});stroke-width:2"/>
+      <rect x="${X(r.p25)}" y="${y - 6}" width="${Math.max(2, X(r.p75) - X(r.p25))}" height="12" rx="3" style="fill:var(${c});opacity:.45"/>
+      <circle cx="${X(r.median)}" cy="${y}" r="5" style="fill:var(${c});stroke:var(--surface);stroke-width:2"/></g>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Rolling 3-year CAGR ranges">${s}</svg>`;
+  el.querySelector("svg").addEventListener("pointermove", (e) => { const g = e.target.closest("g[data-i]"); if (!g) return hideTip(); const r = R[+g.dataset.i];
+    showTip(e, `<b>${r.ticker}</b> · ${r.n.toLocaleString()} windows<br>5th ${pct(r.p05, 0, true)} · 25th ${pct(r.p25, 0, true)}<br>median ${pct(r.median, 1, true)}<br>75th ${pct(r.p75, 0, true)} · 95th ${pct(r.p95, 0, true)}`); });
+  el.querySelector("svg").addEventListener("pointerleave", hideTip);
+  $("#roll3-table").innerHTML = `<thead><tr><th>Ticker</th><th class="n">3y windows</th><th class="n">5th pct</th><th class="n">Median</th><th class="n">95th pct</th><th class="n">Negative</th><th class="n">Lost to SPY</th></tr></thead><tbody>` +
+    R.map((r) => `<tr><td class="tk">${r.ticker}</td><td class="n">${r.n.toLocaleString()}</td><td class="n ${cls(r.p05)}">${pct(r.p05, 0, true)}</td><td class="n">${pct(r.median, 1, true)}</td><td class="n">${pct(r.p95, 0, true)}</td><td class="n">${pct(r.pct_negative, 0)}</td><td class="n">${r.ticker === "SPY" ? "—" : pct(r.pct_below_spy, 0)}</td></tr>`).join("") + `</tbody>`;
+}
+
+/* ---------- 6 · relative ---------- */
+function renderPairs() {
+  $("#pair-table").innerHTML = `<thead><tr><th>Pair</th><th class="n">CAGR A / B</th><th class="n">A ÷ B, total</th><th class="n">1y A won</th><th class="n">Wkly corr</th><th class="n">Beta</th><th class="n">Up / down capture</th><th class="n">Ratio vs high</th></tr></thead><tbody>` +
+    DATA.pairs.map((p) => { const sh = p.years < 1;
+      return `<tr><td class="tk">${p.pair}<span class="sub">${esc(p.label)} · since ${p.start.slice(0, 7)}</span></td>
+      <td class="n">${sh ? '<span class="muted">&lt; 1 yr</span>' : `${pct(p.cagr_a, 1)} / ${pct(p.cagr_b, 1)}`}</td>
+      <td class="n ${cls(p.ratio_change)}">${pct(p.ratio_change, 0, true)}</td><td class="n">${p.pct_1y_windows_a_wins == null ? "—" : pct(p.pct_1y_windows_a_wins, 0)}</td>
+      <td class="n">${num(p.weekly_corr)}</td><td class="n">${num(p.beta_weekly)}</td><td class="n">${num(p.up_capture)} / ${num(p.down_capture)}</td><td class="n ${p.ratio_vs_high < -0.3 ? "down" : ""}">${pct(p.ratio_vs_high, 0)}</td></tr>`; }).join("") + `</tbody>`;
+  const sel = $("#rel-pair");
+  sel.innerHTML = Object.keys(DATA.rel_rolling).map((p) => `<option ${p === S.pair ? "selected" : ""}>${p}</option>`).join("");
+  sel.addEventListener("change", () => { S.pair = sel.value; renderRel(); });
+  const R = DATA.rel_regime;
+  $("#reg-table").innerHTML = `<thead><tr><th>Pair</th><th class="n">Above 200d: A / B</th><th class="n">excess</th><th class="n">Below 200d: A / B</th><th class="n">excess</th></tr></thead><tbody>` +
+    [...new Set(R.map((r) => r.pair))].map((p) => { const a = R.find((r) => r.pair === p && r.regime.includes("above")), b = R.find((r) => r.pair === p && r.regime.includes("below"));
+      if (!a || !b) return "";
+      return `<tr><td class="tk">${p}</td><td class="n">${pct(a.ann_a, 0, true)} / ${pct(a.ann_b, 0, true)}</td><td class="n ${cls(a.ann_excess)}">${pct(a.ann_excess, 1, true)}</td><td class="n">${pct(b.ann_a, 0, true)} / ${pct(b.ann_b, 0, true)}</td><td class="n ${cls(b.ann_excess)}">${pct(b.ann_excess, 1, true)}</td></tr>`; }).join("") + `</tbody>`;
+}
+function renderRel() {
+  const r = DATA.rel_rolling[S.pair]; if (!r) return;
+  const [a, , b] = S.pair.split(" ");
+  $("#rel-cap").textContent = `Trailing 1-year return of ${a} minus ${b}, percentage points · above zero = ${a} led`;
+  lineChart($("#rel-chart"), { dates: r.dates, height: 260, series: [{ short: `${a} − ${b}`, color: "--bh", values: r.v }], yFmt: (v) => pct(v, 0, true), aria: `Rolling 1-year relative return ${S.pair}` });
+}
+
+/* ---------- 7 · trend by era ---------- */
+function renderEra() {
+  const E = DATA.trend_era, eras = [...new Set(E.map((r) => r.era))];
+  $("#era-table").innerHTML = `<thead><tr><th>Era</th><th class="n">Days above</th><th class="n">Ann. return above</th><th class="n">Vol above</th><th class="n">Days below</th><th class="n">Ann. return below</th><th class="n">Vol below</th></tr></thead><tbody>` +
+    eras.map((e) => { const a = E.find((r) => r.era === e && r.state === "above"), b = E.find((r) => r.era === e && r.state === "below");
+      return `<tr><td class="mono">${e}</td><td class="n">${a.days}</td><td class="n" style="background:${heatBg(a.ann, 0.8)};color:${heatInk(a.ann, 0.8)}">${pct(a.ann, 0, true)}</td><td class="n">${pct(a.vol, 0)}</td>
+      <td class="n">${b.days}</td><td class="n" style="background:${heatBg(b.ann, 0.8)};color:${heatInk(b.ann, 0.8)}">${pct(b.ann, 0, true)}</td><td class="n">${pct(b.vol, 0)}</td></tr>`; }).join("") + `</tbody>`;
+}
+
+/* ---------- 8 · leverage ---------- */
+function renderDecay() {
+  const el = $("#decay"), D = DATA.lev_decay;
+  const W = Math.max(320, el.clientWidth || 800), H = 360, m = { t: 12, r: 16, b: 40, l: 56 };
+  const xs = D.map((d) => d.vol), ys = D.map((d) => d.shortfall);
+  const x0 = 0, x1 = Math.max(...xs) * 1.05, y0 = Math.min(...ys) * 1.05, y1 = Math.max(0.15, Math.max(...ys) * 1.1);
+  const X = (v) => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r), Y = (v) => m.t + (1 - (v - y0) / (y1 - y0)) * (H - m.t - m.b);
+  let s = `<g class="grid">`;
+  for (let v = -3; v <= 0.5; v += 0.5) if (v >= y0 && v <= y1) s += `<line x1="${m.l}" x2="${W - m.r}" y1="${Y(v)}" y2="${Y(v)}"/>`;
+  s += `</g>`;
+  for (let v = -3; v <= 0.5; v += 0.5) if (v >= y0 && v <= y1) s += `<text x="${m.l - 8}" y="${Y(v) + 4}" text-anchor="end">${pct(v, 0, true)}</text>`;
+  for (let v = 0.2; v <= x1; v += 0.2) s += `<text x="${X(v)}" y="${H - m.b + 16}" text-anchor="middle">${pct(v, 0)}</text>`;
+  s += `<text x="${(m.l + W - m.r) / 2}" y="${H - 4}" text-anchor="middle">index volatility over the year</text>`;
+  s += `<line class="baseline" x1="${m.l}" x2="${W - m.r}" y1="${Y(0)}" y2="${Y(0)}"/>`;
+  const k = 2 * 0.03 + 0.025; let th = "";
+  for (let v = 0.1; v <= x1; v += 0.01) { const y = -3 * v * v - k; if (y < y0) break; th += (th ? "L" : "M") + X(v).toFixed(1) + "," + Y(y).toFixed(1); }
+  const order = ["3x synthetic (1994+)", "SOXL actual"];
+  order.forEach((ser) => D.forEach((d, i) => { if (d.series !== ser) return;
+    s += `<circle data-i="${i}" cx="${X(d.vol).toFixed(1)}" cy="${Y(d.shortfall).toFixed(1)}" r="4" style="fill:var(${ser === "SOXL actual" ? "--bh" : "--rc"});opacity:.75;stroke:var(--surface);stroke-width:1"/>`; }));
+  s += `<path d="${th}" style="fill:none;stroke:var(--ink-2);stroke-width:2;stroke-dasharray:5 4"/>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Leverage shortfall vs volatility">${s}</svg>`;
+  el.querySelector("svg").addEventListener("pointermove", (e) => { const c = e.target.closest("circle[data-i]"); if (!c) return hideTip(); const d = D[+c.dataset.i];
+    showTip(e, `<b>${d.series === "SOXL actual" ? "SOXL" : "3× synthetic"} · year to ${fmtDate(d.date)}</b><br>index vol ${pct(d.vol, 0)}<br>index ${pct(d.base_1y, 0, true)} · 3× ${pct(d.lev_1y, 0, true)}<br>shortfall vs 3× log return ${pct(d.shortfall, 0, true)}`); });
+  el.querySelector("svg").addEventListener("pointerleave", hideTip);
+  const F = DATA.lev_fit;
+  $("#fit-note").innerHTML = F.map((f) => `<strong>${f.series === "SOXL actual" ? "Real SOXL" : "Synthetic 3×"}:</strong> slope ${num(f.slope)} (theory −3), R² ${num(f.r2)}`).join(" · ") +
+    `. Real SOXL's fitted slope is steeper: it lost a little less than the model in calm years and a little more in volatile ones, probably from swap resets and rebalancing slippage. The y-axis is in log-return terms, which is why it can pass −100%. The theory curve assumes a 3% T-bill.`;
+  $("#be-table").innerHTML = `<thead><tr><th class="n">Index vol</th><th class="n">Decay / yr</th><th class="n">For 3× to break even</th><th class="n">For 3× to match 1×</th></tr></thead><tbody>` +
+    DATA.lev_be.map((r) => `<tr><td class="n">${pct(r.base_vol, 0)}</td><td class="n down">${pct(-r.decay_per_year, 0)}</td><td class="n">${pct(r.base_ret_for_3x_breakeven, 0, true)}</td><td class="n">${pct(r.base_ret_for_3x_eq_1x, 0, true)}</td></tr>`).join("") + `</tbody>`;
+  $("#vol-table").innerHTML = `<thead><tr><th>Index vol that year</th><th class="n">Days</th><th class="n">SOXL beat 1×</th><th class="n">Median SOXL</th><th class="n">Median 1×</th></tr></thead><tbody>` +
+    DATA.lev_vol.map((r) => `<tr><td class="mono">${r.bucket.replace("(", "").replace("]", "").split(", ").map((x) => pct(+x, 0)).join(" – ").replace("200%", "+")}</td><td class="n">${r.n_days}</td><td class="n">${pct(r.soxl_beats_1x, 0)}</td><td class="n ${cls(r.median_soxl)}">${pct(r.median_soxl, 0, true)}</td><td class="n">${pct(r.median_base, 0, true)}</td></tr>`).join("") + `</tbody>`;
+  const c = DATA.lev_cal.reduce((a, b) => Math.abs(b.gap) < Math.abs(a.gap) ? b : a);
+  $("#cal-note").textContent = `With a ${pct(c.cost, 2)} annual cost on top of T-bill financing, the synthetic compounds at ${pct(c.syn_cagr, 2)} against SOXL's ${pct(c.act_cagr, 2)} (2010–2026), with ${num(c.daily_corr, 4)} daily correlation. The same model reproduces USD, SSG and SOXS less closely: USD and SSG track a different semiconductor index, not SOX.`;
+}
+function renderTrack() {
+  const T = DATA.lev_track.filter((r) => r.fund === S.fund);
+  $("#tr-table").innerHTML = `<thead><tr><th>Year</th><th class="n">Index</th><th class="n">Index vol</th><th class="n">${S.fund} actual</th><th class="n">Synthetic</th><th class="n">Gap, pp</th></tr></thead><tbody>` +
+    T.slice().reverse().map((r) => `<tr><td class="mono">${r.year}</td><td class="n ${cls(r.base)}">${pct(r.base, 0, true)}</td><td class="n">${pct(r.base_vol, 0)}</td><td class="n ${cls(r.actual)}">${pct(r.actual, 0, true)}</td><td class="n">${pct(r.synthetic, 0, true)}</td><td class="n muted">${num((r.actual - r.synthetic) * 100, 1)}</td></tr>`).join("") + `</tbody>`;
+}
+seg("tr-fund", [["SOXL", "SOXL"], ["SOXS", "SOXS"], ["USD", "USD"], ["SSG", "SSG"]], () => S.fund, (v) => { S.fund = v; renderTrack(); });
+
+function renderCharts() { renderEquity(); renderRoll(); renderRel(); renderDecay(); }
+renderPerf(); renderDD(); renderYears(); renderPairs(); renderEra(); renderTrack(); renderCharts();
+let rz; addEventListener("resize", () => { cancelAnimationFrame(rz); rz = requestAnimationFrame(renderCharts); });
+</script>

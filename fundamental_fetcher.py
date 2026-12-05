@@ -33,7 +33,7 @@ import numpy as np
 import yfinance as yf
 
 import storage
-from yf_session import YF_SESSION
+from yf_session import YF_SESSION, YF_DL_LOCK
 
 CST = ZoneInfo("America/Chicago")
 _RETRY_DELAYS = [5, 10, 20]
@@ -261,8 +261,12 @@ def _normalize(ticker: str) -> str:
         return ticker
     for suffix in ["", ".NS", ".BO"]:
         try:
-            if not yf.Ticker(ticker + suffix, session=YF_SESSION).history(period="1d").empty:
-                return ticker + suffix
+            # YF_DL_LOCK: this history() call runs inside the CONCURRENT fund
+            # worker pool -- unlocked, it can cross-contaminate with any other
+            # in-flight price-history download (see yf_session.py).
+            with YF_DL_LOCK:
+                if not yf.Ticker(ticker + suffix, session=YF_SESSION).history(period="1d").empty:
+                    return ticker + suffix
         except Exception:
             pass
     return ticker
@@ -328,6 +332,13 @@ def fetch_fundamental(ticker: str,
 
         # Live fields (price-driven, always fresh)
         market_cap = _safe(_raw(price_m, "marketCap"), 0)
+        if market_cap is None:
+            # Fallback: summaryDetail.nonDilutedMarketCap when price.marketCap is
+            # absent. Verified across a broad sample the two track within ~2% for
+            # most tickers (worst observed ~10% for ADRs like TSM, where diluted
+            # vs basic share counts differ) -- a close-enough estimate is far
+            # better than no market cap at all (drives cap bucketing/filtering).
+            market_cap = _safe(_raw(qs.get("summaryDetail", {}), "nonDilutedMarketCap"), 0)
         forward_pe = _safe(_raw(stats_m, "forwardPE"),   2)
         pb_ratio   = _safe(_raw(stats_m, "priceToBook"), 2)
         sector     = profile.get("sector")   or "N/A"
@@ -543,11 +554,15 @@ def fetch_fundamental(ticker: str,
 
         # ── Extended valuation (all from existing Call 1 modules) ─────────────
         beta                 = _safe(_raw(stats_m, "beta"), 3)
-        trailing_pe          = _safe(_raw(stats_m, "trailingPE"), 2)
+        # trailingPE is in summaryDetail, NOT defaultKeyStatistics (reading it
+        # from stats_m returned None for every ticker). trailingPegRatio no
+        # longer exists in any module -- pegRatio (below, shown as "PEG Ratio")
+        # is the only PEG Yahoo provides -- so the redundant "Trailing PEG" was
+        # removed.
+        trailing_pe          = _safe(_raw(qs.get("summaryDetail", {}), "trailingPE"), 2)
         trailing_eps         = _safe(_raw(stats_m, "trailingEps"), 4)
         forward_eps_v        = _safe(_raw(stats_m, "forwardEps"), 4)
         peg_ratio            = _safe(_raw(stats_m, "pegRatio"), 3)
-        trailing_peg         = _safe(_raw(stats_m, "trailingPegRatio"), 3)
         enterprise_value     = _safe(_raw(stats_m, "enterpriseValue"), 0)
         ev_to_ebitda         = _safe(_raw(stats_m, "enterpriseToEbitda"), 3)
         ev_to_revenue        = _safe(_raw(stats_m, "enterpriseToRevenue"), 3)
@@ -565,26 +580,45 @@ def fetch_fundamental(ticker: str,
         total_cash           = _safe(_raw(fin_m, "totalCash"), 0)
         total_debt_spot      = _safe(_raw(fin_m, "totalDebt"), 0)
         fcf_spot             = _safe(_raw(fin_m, "freeCashflow"), 0)
+        # Currency the company's financial statements are reported in --
+        # e.g. "USD", "CNY", "EUR". Every quarterly/annual $ figure fetched
+        # via the v8 timeseries API (revenue, EPS, net income, etc. below)
+        # and the "spot" fields above (total_cash, total_debt_spot, fcf_spot,
+        # revenue_per_share) is in THIS currency, not necessarily USD --
+        # app.py converts using this at display time.
+        financial_currency   = _raw(fin_m, "financialCurrency")
 
-        # ── Finviz override: use newer earnings data if available ──────────────
+        # ── Finviz override: use newer earnings data when Yahoo's own
+        # quarterly TIMESERIES is genuinely a quarter behind Finviz. ───────────
+        # Freshness is judged by q_end_date (the timeseries' latest quarter-end,
+        # set above from quarterlyBasicEPS) -- NOT mostRecentQuarter (mrq).
+        # mrq can advance a quarter before the EPS timeseries AND earningsGrowth
+        # do: e.g. ESTC had mrq=2026-07-31 but its EPS timeseries still ended
+        # 2026-04-30 and financialData.earningsGrowth was absent, so an
+        # mrq-based gate wrongly skipped the override and left Q EPS YoY on the
+        # stale (anomalous 4.18) quarter. Finviz announces <=~90d after a
+        # quarter-end, so a >100d gap between Finviz's date and the timeseries
+        # quarter-end means Finviz is a real quarter ahead.
+        #
+        # Per-metric rule: Yahoo's own financialData.revenueGrowth/earningsGrowth
+        # (already applied in the default path above) is ALWAYS kept when
+        # present -- the Finviz recompute only fills a YoY that Yahoo did not
+        # provide (raw_q_* is None). This keeps MNDY/KARO on Yahoo's growth
+        # fields while fixing ESTC-style tickers whose EPS growth Yahoo lacks.
+        # A metric is thus either fully Yahoo or fully Finviz -- never a mix --
+        # so the q_*_source "Finviz" prefix (which tells app.py the value is
+        # already USD, skip FX) stays consistent with the stored figure.
         fviz = storage.get_latest_earnings(ticker)
         if fviz and fviz.get("earnings_date"):
-            fviz_date    = fviz["earnings_date"]
-            yahoo_q_date = q_end_date or ""
-            if fviz_date > yahoo_q_date:
-                # Finviz has a more recent quarter — override q_eps and q_revenue
-                if fviz.get("eps_gaap_act") is not None:
-                    q_eps        = _safe(fviz["eps_gaap_act"])
-                    q_eps_source = (
-                        f"Finviz EPS GAAP Act ({fviz_date}) + computed vs Yahoo prior-year timeseries"
-                    )
-                if fviz.get("rev_act_m") is not None:
-                    q_revenue    = _safe(fviz["rev_act_m"]) * 1_000_000
-                    q_rev_source = (
-                        f"Finviz Revenue Act $M ({fviz_date}) + computed vs Yahoo prior-year timeseries"
-                    )
-
-                # Recompute YoY using Yahoo timeseries as denominator
+            fviz_date = fviz["earnings_date"]
+            _ts_qend  = date.fromisoformat(q_end_date) if q_end_date else None
+            _finviz_ahead = (
+                _ts_qend is None
+                or date.fromisoformat(fviz_date) > _ts_qend + timedelta(days=100)
+            )
+            if _finviz_ahead:
+                _eps_overridden = fviz.get("eps_gaap_act") is not None
+                _rev_overridden = fviz.get("rev_act_m") is not None
                 target_prior = date.fromisoformat(fviz_date) - timedelta(days=365)
 
                 def _closest_ts_value(ts_list, target_date):
@@ -603,31 +637,59 @@ def fetch_fundamental(ticker: str,
                             pass
                     return _safe(best)
 
-                prior_rev = _closest_ts_value(q_rev_ts, target_prior)
-                if q_revenue and prior_rev and prior_rev != 0:
-                    q_rev_yoy    = round((q_revenue - prior_rev) / abs(prior_rev) * 100, 2)
-                else:
-                    q_rev_source = q_rev_source.replace(
-                        "+ computed vs Yahoo prior-year timeseries", "— YoY unavailable"
-                    )
+                # Currency guard: Finviz figures are USD; the Yahoo timeseries
+                # denominator is in the company's reporting currency. For a
+                # non-USD reporter, comparing them raw produces nonsense YoY
+                # (observed: TSM ~-95% "decline" = $39B USD vs NT$889B TWD).
+                _is_foreign = bool(financial_currency) and financial_currency != "USD"
+                _fx_rate = storage.get_fx_rates().get(financial_currency) if _is_foreign else None
+                _did_override = False
 
-                prior_eps = _closest_ts_value(q_eps_ts, target_prior)
-                if q_eps is not None and prior_eps and prior_eps != 0:
-                    q_eps_yoy    = round((q_eps - prior_eps) / abs(prior_eps) * 100, 2)
-                else:
-                    q_eps_source = q_eps_source.replace(
-                        "+ computed vs Yahoo prior-year timeseries", "— YoY unavailable"
-                    )
+                # Revenue: only when Yahoo gave no revenueGrowth of its own.
+                if raw_q_rev is None and _rev_overridden:
+                    q_revenue = _safe(fviz["rev_act_m"]) * 1_000_000
+                    prior_rev = _closest_ts_value(q_rev_ts, target_prior)
+                    if _is_foreign and prior_rev is not None:
+                        # Numerator is Finviz USD; convert the local-currency
+                        # prior-year denominator to USD too (revenue is
+                        # company-wide, so FX alone reconciles it).
+                        prior_rev = prior_rev * _fx_rate if _fx_rate is not None else None
+                    if q_revenue and prior_rev and prior_rev != 0:
+                        q_rev_yoy    = round((q_revenue - prior_rev) / abs(prior_rev) * 100, 2)
+                        q_rev_source = f"Finviz Revenue Act $M ({fviz_date}) + computed vs Yahoo prior-year timeseries"
+                    else:
+                        q_rev_yoy    = None
+                        q_rev_source = f"Finviz Revenue Act $M ({fviz_date}) — YoY unavailable"
+                    _did_override = True
 
-                # Store computed YoY back to earnings_history
-                storage.save_earnings(ticker, {
-                    "earnings_date": fviz_date,
-                    "q_rev_yoy":     q_rev_yoy,
-                    "q_eps_yoy":     q_eps_yoy,
-                })
+                # EPS: only when Yahoo gave no earningsGrowth of its own.
+                if raw_q_eps is None and _eps_overridden:
+                    q_eps = _safe(fviz["eps_gaap_act"])
+                    prior_eps = _closest_ts_value(q_eps_ts, target_prior)
+                    if _is_foreign:
+                        # EPS is per-share: Finviz reports USD per ADR/listed
+                        # share, Yahoo timeseries reports local currency per
+                        # ORDINARY share. Without the ADR conversion ratio these
+                        # cannot be reconciled by FX alone -- mark unavailable
+                        # rather than compute a structurally wrong number.
+                        prior_eps = None
+                    if q_eps is not None and prior_eps and prior_eps != 0:
+                        q_eps_yoy    = round((q_eps - prior_eps) / abs(prior_eps) * 100, 2)
+                        q_eps_source = f"Finviz EPS GAAP Act ({fviz_date}) + computed vs Yahoo prior-year timeseries"
+                    else:
+                        q_eps_yoy    = None
+                        q_eps_source = f"Finviz EPS GAAP Act ({fviz_date}) — YoY unavailable"
+                    _did_override = True
 
-                # Yahoo's q_end_date refers to the prior (stale) quarter — clear it
-                q_end_date = None
+                if _did_override:
+                    # Persist recomputed YoY, and clear Yahoo's now-stale
+                    # (prior-quarter) q_end_date.
+                    storage.save_earnings(ticker, {
+                        "earnings_date": fviz_date,
+                        "q_rev_yoy":     q_rev_yoy,
+                        "q_eps_yoy":     q_eps_yoy,
+                    })
+                    q_end_date = None
 
         # Build flat info dict (backward-compatible with app.py raw_info_json)
         flat_info = {
@@ -707,7 +769,6 @@ def fetch_fundamental(ticker: str,
             "trailing_eps":          trailing_eps,
             "forward_eps":           forward_eps_v,
             "peg_ratio":             peg_ratio,
-            "trailing_peg":          trailing_peg,
             "dividend_yield":        dividend_yield,
             "dividend_rate":         dividend_rate,
             "payout_ratio":          payout_ratio,
@@ -722,6 +783,7 @@ def fetch_fundamental(ticker: str,
             "total_cash":            total_cash,
             "total_debt_spot":       total_debt_spot,
             "fcf_spot":              fcf_spot,
+            "financial_currency":    financial_currency,
             # Income statement Q+A
             "q_gross_profit":        q_gross_profit,
             "a_gross_profit":        a_gross_profit,
@@ -805,7 +867,6 @@ def fetch_fundamental(ticker: str,
             "trailing_eps":          trailing_eps,
             "forward_eps":           forward_eps_v,
             "peg_ratio":             peg_ratio,
-            "trailing_peg":          trailing_peg,
             "dividend_yield":        dividend_yield,
             "dividend_rate":         dividend_rate,
             "payout_ratio":          payout_ratio,
@@ -820,6 +881,7 @@ def fetch_fundamental(ticker: str,
             "total_cash":            total_cash,
             "total_debt_spot":       total_debt_spot,
             "fcf_spot":              fcf_spot,
+            "financial_currency":    financial_currency,
             # Income statement
             "q_gross_profit":        q_gross_profit,
             "a_gross_profit":        a_gross_profit,

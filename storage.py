@@ -399,14 +399,48 @@ CREATE TABLE IF NOT EXISTS earnings_fetch_log (
 
 _DDL_PRICE_HISTORY = """
 CREATE TABLE IF NOT EXISTS price_history (
-    ticker  TEXT   NOT NULL,
-    date    DATE   NOT NULL,
-    open    DOUBLE,
-    high    DOUBLE,
-    low     DOUBLE,
-    close   DOUBLE,
-    volume  BIGINT,
+    ticker     TEXT   NOT NULL,
+    date       DATE   NOT NULL,
+    open       DOUBLE,
+    high       DOUBLE,
+    low        DOUBLE,
+    close      DOUBLE,
+    adj_close  DOUBLE,
+    volume     BIGINT,
     PRIMARY KEY (ticker, date)
+);
+"""
+
+# One row per ticker once a full-window (10y) technical download has
+# completed successfully. Presence in this table -- not an absolute date
+# threshold -- is what fetch_and_store_bulk's fast (incremental-download)
+# path checks before trusting a ticker's stored price_history depth; a
+# threshold like "history spans >= 9y" would permanently trap recently
+# listed tickers that will never have that much data. earliest_date is the
+# oldest date Yahoo actually returned for that ticker (may be far short of
+# the requested 10y window for young tickers -- that's fine, it just means
+# "this is everything Yahoo has").
+_DDL_TICKER_HISTORY_DEPTH = """
+CREATE TABLE IF NOT EXISTS ticker_history_depth (
+    ticker         TEXT PRIMARY KEY,
+    earliest_date  DATE,
+    updated_at     TIMESTAMP
+);
+"""
+
+# One row per (ticker, day) when a scan skipped a ticker because its bulk
+# download returned no data (delisted OR transient empty batch). The
+# auto-scan poll treats "attempted today" the same as "scanned today" for
+# idempotency, so a batch that legitimately/spuriously returns empty stops
+# re-triggering a fresh full scan every 5 minutes for the same tickers (which
+# both wasted work and re-hit Yahoo, perpetuating throttling). Not consulted
+# by manual Run Unseen/Stale buttons -- a user-initiated retry is deliberate.
+_DDL_SCAN_SKIP_LOG = """
+CREATE TABLE IF NOT EXISTS scan_skip_log (
+    ticker     TEXT NOT NULL,
+    skip_date  DATE NOT NULL,
+    reason     TEXT,
+    PRIMARY KEY (ticker, skip_date)
 );
 """
 
@@ -525,6 +559,8 @@ CREATE TABLE IF NOT EXISTS index_dashboard (
     close       DOUBLE,
     change_pct  DOUBLE,
     rsi_14      DOUBLE,
+    close_date  DATE,
+    rsi_date    DATE,
     updated_at  TIMESTAMP NOT NULL
 );
 """
@@ -532,6 +568,20 @@ CREATE TABLE IF NOT EXISTS index_dashboard (
 # rsi_14 is NULL for tickers the dashboard doesn't compute RSI for (only SOXL
 # today). Refreshed by a background thread spawned from _launch_scan() on
 # every market scan (selected tickers or all tickers) -- see app.py.
+
+_DDL_FX_RATES = """
+CREATE TABLE IF NOT EXISTS fx_rates (
+    currency     TEXT PRIMARY KEY,
+    rate_to_usd  DOUBLE,
+    updated_at   TIMESTAMP NOT NULL
+);
+"""
+# rate_to_usd is always normalized so "local amount * rate_to_usd = USD
+# amount" regardless of how Yahoo's own "{CUR}=X" quote happens to be
+# oriented for that currency -- see fx_rates.py. One row per currency
+# actually in use across fundamentals.financial_currency, full-refreshed
+# (not per-row staleness-checked) by a background thread spawned alongside
+# the index dashboard refresh -- see app.py's _start_scan_thread.
 
 _DDL_TRIGGER_CACHE = """
 CREATE TABLE IF NOT EXISTS trigger_cache (
@@ -548,6 +598,45 @@ CREATE TABLE IF NOT EXISTS trigger_cache (
     PRIMARY KEY (cache_key, ticker)
 );
 """
+
+_DDL_ETF_PROFILE = """
+CREATE TABLE IF NOT EXISTS etf_profile (
+    ticker              TEXT NOT NULL,
+    fetch_date          DATE NOT NULL,
+    long_name           TEXT,
+    category            TEXT,
+    fund_family         TEXT,
+    legal_type          TEXT,
+    expense_ratio       DOUBLE,
+    aum                 DOUBLE,
+    nav                 DOUBLE,
+    yield_pct           DOUBLE,
+    ytd_return          DOUBLE,
+    three_year_return   DOUBLE,
+    five_year_return    DOUBLE,
+    beta_3y             DOUBLE,
+    avg_volume          DOUBLE,
+    trailing_pe         DOUBLE,
+    fifty_two_wk_high   DOUBLE,
+    fifty_two_wk_low    DOUBLE,
+    prev_close          DOUBLE,
+    stock_pct           DOUBLE,
+    bond_pct            DOUBLE,
+    cash_pct            DOUBLE,
+    other_pct           DOUBLE,
+    sector_weightings_json TEXT,
+    top_holdings_json   TEXT,
+    description         TEXT,
+    raw_info_json       TEXT,
+    fetched_at          TIMESTAMP,
+    PRIMARY KEY (ticker, fetch_date)
+);
+"""
+# ETF fund fundamentals (one row per ticker per fetch date). Distinct from the
+# stock `fundamentals` table -- ETFs have no EPS/revenue/PE-vs-peer; they carry
+# expense ratio, AUM, category, yield, trailing returns, asset-class splits, and
+# sector/holdings weights (JSON) for the detail drill-down. Populated by
+# etf_fetcher.py. ETF *technicals* live in tech_indicators with asset_type='etf'.
 
 _init_lock = threading.Lock()
 _db_lock   = threading.RLock()    # serialises ALL DB operations (reads + writes)
@@ -613,13 +702,17 @@ def init_db() -> None:
     con.execute(_DDL_EARNINGS)
     con.execute(_DDL_EARNINGS_LOG)
     con.execute(_DDL_PRICE_HISTORY)
+    con.execute(_DDL_TICKER_HISTORY_DEPTH)
+    con.execute(_DDL_SCAN_SKIP_LOG)
     con.execute(_DDL_SWING_PRICE_HISTORY)
     con.execute(_DDL_SWING_PRICE_HISTORY_META)
     con.execute(_DDL_BACKTEST_RUNS)
     con.execute(_DDL_BACKTEST_TRANSACTIONS)
     con.execute(_DDL_BACKTEST_DAILY_HISTORY)
     con.execute(_DDL_INDEX_DASHBOARD)
+    con.execute(_DDL_FX_RATES)
     con.execute(_DDL_TRIGGER_CACHE)
+    con.execute(_DDL_ETF_PROFILE)
     # Migrate: add columns introduced after initial schema creation
     _migrate_add_columns(con)
 
@@ -691,6 +784,36 @@ def _migrate_add_columns(con) -> None:
         ("swing_low_date",         "TEXT"),
         ("pct_from_swing_high",    "DOUBLE"),
         ("pct_from_swing_low",     "DOUBLE"),
+        # ── Momentum / high-potential screen ──────────────────────────────
+        ("sma100",                 "DOUBLE"),
+        ("pct_from_sma100",        "DOUBLE"),
+        ("ma50_gt_ma100",          "BOOLEAN"),
+        ("ma100_gt_ma150",         "BOOLEAN"),
+        ("med_vol_ratio_60d",      "DOUBLE"),
+        ("med_vol_ratio_90d",      "DOUBLE"),
+        ("low_close_26w",          "DOUBLE"),
+        ("px_over_26w_low",        "DOUBLE"),
+        ("ret_20d",                "DOUBLE"),
+        ("max_rsi_60d",            "DOUBLE"),
+        ("max_rsi_90d",            "DOUBLE"),
+        # ── ETF screener extras (also usable for stocks) ──────────────────
+        ("asset_type",             "TEXT DEFAULT 'stock'"),
+        ("ret_1d",                 "DOUBLE"),
+        ("ret_5d",                 "DOUBLE"),
+        ("ret_10d",                "DOUBLE"),
+        ("ret_60d",                "DOUBLE"),
+        ("ret_126d",               "DOUBLE"),
+        ("ret_252d",               "DOUBLE"),
+        ("bb_width",               "DOUBLE"),
+        ("bb_width_percentile",    "DOUBLE"),
+        ("rsi_change_5d",          "DOUBLE"),
+        ("vol_ratio",              "DOUBLE"),
+        ("trend_score",            "DOUBLE"),
+        ("rs_spy_20d",             "DOUBLE"),
+        ("rs_spy_60d",             "DOUBLE"),
+        ("rs_spy_126d",            "DOUBLE"),
+        ("beta_spy_60d",           "DOUBLE"),
+        ("corr_spy_60d",           "DOUBLE"),
     ]
     existing = {row[0] for row in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'tech_indicators'"
@@ -704,6 +827,7 @@ def _migrate_add_columns(con) -> None:
     if not _backfills_done:
         _backfill_high_low_flags(con)
         _backfill_prior_high_days(con)
+        _fix_3y_window_fields(con)
         _backfills_done = True
 
     # Add status column to analysis_runs if missing
@@ -752,7 +876,9 @@ def _migrate_add_columns(con) -> None:
         ("trailing_eps",        "DOUBLE"),
         ("forward_eps",         "DOUBLE"),
         ("peg_ratio",           "DOUBLE"),
-        ("trailing_peg",        "DOUBLE"),
+        # trailing_peg removed -- Yahoo has no trailingPegRatio field; pegRatio
+        # (peg_ratio, shown as "PEG Ratio") is the only PEG. Any existing DB
+        # column is left in place (harmless, unused) since ALTER can't drop it.
         ("dividend_yield",      "DOUBLE"),   # fraction (0.005 = 0.5%)
         ("dividend_rate",       "DOUBLE"),
         ("payout_ratio",        "DOUBLE"),   # fraction
@@ -767,6 +893,12 @@ def _migrate_add_columns(con) -> None:
         ("total_cash",          "DOUBLE"),
         ("total_debt_spot",     "DOUBLE"),
         ("fcf_spot",            "DOUBLE"),
+        # Currency the company's financial statements are reported in (e.g.
+        # "USD", "CNY", "EUR") -- every $ figure fetched via the v8 timeseries
+        # API plus the "spot" fields above is in THIS currency, not
+        # necessarily USD. See app.py's _to_usd/_b_fx for the display-time
+        # conversion using this + the fx_rates table below.
+        ("financial_currency",  "TEXT"),
         # Income statement Q+A values and YoY (Call 2 timeseries, no extra HTTP calls)
         ("q_gross_profit",      "DOUBLE"), ("a_gross_profit",      "DOUBLE"),
         ("q_gross_profit_yoy",  "DOUBLE"), ("a_gross_profit_yoy",  "DOUBLE"),
@@ -823,14 +955,24 @@ def _migrate_add_columns(con) -> None:
         if col not in existing_earn:
             con.execute(f"ALTER TABLE earnings_history ADD COLUMN {col} {dtype}")
 
-    # Add OHLC columns to price_history
-    new_ph_cols = [("open", "DOUBLE"), ("high", "DOUBLE"), ("low", "DOUBLE")]
+    # Add OHLC(+adj_close) columns to price_history
+    new_ph_cols = [("open", "DOUBLE"), ("high", "DOUBLE"), ("low", "DOUBLE"),
+                   ("adj_close", "DOUBLE")]
     existing_ph = {row[0] for row in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'price_history'"
     ).fetchall()}
     for col, dtype in new_ph_cols:
         if col not in existing_ph:
             con.execute(f"ALTER TABLE price_history ADD COLUMN {col} {dtype}")
+
+    # Add per-metric as-of dates to index_dashboard
+    new_dash_cols = [("close_date", "DATE"), ("rsi_date", "DATE")]
+    existing_dash = {row[0] for row in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'index_dashboard'"
+    ).fetchall()}
+    for col, dtype in new_dash_cols:
+        if col not in existing_dash:
+            con.execute(f"ALTER TABLE index_dashboard ADD COLUMN {col} {dtype}")
 
 
 def _backfill_high_low_flags(con) -> None:
@@ -857,7 +999,7 @@ def _backfill_high_low_flags(con) -> None:
                 made_high_22d  = CASE WHEN w.rn >= 22  THEN w.h >= w.max_h_22d  ELSE NULL END,
                 made_high_252d = CASE WHEN w.rn >= 252 THEN w.h >= w.max_h_252d ELSE NULL END,
                 made_high_3m   = CASE WHEN w.rn >= 63  THEN w.h >= w.max_h_3m   ELSE NULL END,
-                made_high_3y   = w.h >= w.max_h_all,
+                made_high_3y   = w.h >= w.max_h_3y,
                 made_low_5d    = CASE WHEN w.rn >= 5   THEN w.l <= w.min_l_5d   ELSE NULL END,
                 made_low_22d   = CASE WHEN w.rn >= 22  THEN w.l <= w.min_l_22d  ELSE NULL END,
                 made_low_252d  = CASE WHEN w.rn >= 252 THEN w.l <= w.min_l_252d ELSE NULL END
@@ -879,9 +1021,13 @@ def _backfill_high_low_flags(con) -> None:
                     MAX(COALESCE(high, close)) OVER (
                         PARTITION BY ticker ORDER BY date
                         ROWS BETWEEN 251 PRECEDING AND CURRENT ROW) AS max_h_252d,
+                    -- 756 trading days incl. today (252*3), matching the
+                    -- fetcher's high.tail(756).max(). Was UNBOUNDED PRECEDING,
+                    -- which equalled "3y" only while price_history held ~3y;
+                    -- with the 10y window it became an all-time high.
                     MAX(COALESCE(high, close)) OVER (
                         PARTITION BY ticker ORDER BY date
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS max_h_all,
+                        ROWS BETWEEN 755 PRECEDING AND CURRENT ROW) AS max_h_3y,
                     MIN(COALESCE(low,  close)) OVER (
                         PARTITION BY ticker ORDER BY date
                         ROWS BETWEEN 4 PRECEDING AND CURRENT ROW) AS min_l_5d,
@@ -926,7 +1072,7 @@ def _backfill_prior_high_days(con) -> None:
                 days_since_prior_high_22d  = CASE WHEN w.rn > 22  THEN w.rn - 1 - w.am_22d  ELSE NULL END,
                 days_since_prior_high_63d  = CASE WHEN w.rn > 63  THEN w.rn - 1 - w.am_63d  ELSE NULL END,
                 days_since_prior_high_252d = CASE WHEN w.rn > 252 THEN w.rn - 1 - w.am_252d ELSE NULL END,
-                days_since_prior_high_3y   = CASE WHEN w.rn > 1   THEN w.rn - 1 - w.am_3y   ELSE NULL END
+                days_since_prior_high_3y   = CASE WHEN w.rn > 756 THEN w.rn - 1 - w.am_3y   ELSE NULL END
             FROM (
                 WITH base AS (
                     SELECT ticker, date,
@@ -939,7 +1085,12 @@ def _backfill_prior_high_days(con) -> None:
                     ARG_MAX(rn, h) OVER (PARTITION BY ticker ORDER BY rn ROWS BETWEEN 22  PRECEDING AND 1 PRECEDING) AS am_22d,
                     ARG_MAX(rn, h) OVER (PARTITION BY ticker ORDER BY rn ROWS BETWEEN 63  PRECEDING AND 1 PRECEDING) AS am_63d,
                     ARG_MAX(rn, h) OVER (PARTITION BY ticker ORDER BY rn ROWS BETWEEN 252 PRECEDING AND 1 PRECEDING) AS am_252d,
-                    ARG_MAX(rn, h) OVER (PARTITION BY ticker ORDER BY rn ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS am_3y
+                    -- 756 trading days immediately before today (252*3),
+                    -- matching the fetcher's _days_since_prior_high(high, 756).
+                    -- Was UNBOUNDED PRECEDING (+ guard rn>1), which equalled
+                    -- "3y" only while price_history held ~3y; with the 10y
+                    -- window it scanned all history and returned values >756.
+                    ARG_MAX(rn, h) OVER (PARTITION BY ticker ORDER BY rn ROWS BETWEEN 756 PRECEDING AND 1 PRECEDING) AS am_3y
                 FROM base
             ) w
             WHERE ti.ticker = w.ticker AND ti.as_of_date = w.date
@@ -947,6 +1098,52 @@ def _backfill_prior_high_days(con) -> None:
         print(f"[storage] Backfilled days_since_prior_high_* for {needs} rows")
     except Exception as e:
         print(f"[storage] backfill_prior_high_days failed: {e}")
+
+
+def _fix_3y_window_fields(con) -> None:
+    """One-time correction of days_since_prior_high_3y / made_high_3y rows that
+    were written by the OLD unbounded-window backfills (correct at the 3y fetch
+    window, wrong once price_history grew to 10y). Self-detecting + idempotent:
+    only the buggy unbounded query can produce days_since_prior_high_3y > 755
+    (the corrected 756-bar window maxes out at 755), so once corrected this is
+    a no-op. Recomputes BOTH fields with the SAME 756-bar frames as the fixed
+    _backfill_* helpers above -- see those for the window rationale. The
+    ordinary backfills only re-run on NULL guard columns, so they would NOT
+    otherwise repair these already-populated rows."""
+    try:
+        bad = con.execute(
+            "SELECT 1 FROM tech_indicators WHERE days_since_prior_high_3y > 755 LIMIT 1"
+        ).fetchone()
+    except Exception:
+        return
+    if not bad:
+        return
+
+    try:
+        con.execute("""
+            UPDATE tech_indicators AS ti
+            SET days_since_prior_high_3y = CASE WHEN w.rn > 756 THEN w.rn - 1 - w.am_3y ELSE NULL END,
+                made_high_3y             = w.h >= w.max_h_3y
+            FROM (
+                WITH base AS (
+                    SELECT ticker, date,
+                           COALESCE(high, close) AS h,
+                           ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date) AS rn,
+                           MAX(COALESCE(high, close)) OVER (
+                               PARTITION BY ticker ORDER BY date
+                               ROWS BETWEEN 755 PRECEDING AND CURRENT ROW) AS max_h_3y
+                    FROM price_history
+                )
+                SELECT ticker, date, rn, h, max_h_3y,
+                    ARG_MAX(rn, h) OVER (PARTITION BY ticker ORDER BY rn
+                        ROWS BETWEEN 756 PRECEDING AND 1 PRECEDING) AS am_3y
+                FROM base
+            ) w
+            WHERE ti.ticker = w.ticker AND ti.as_of_date = w.date
+        """)
+        print("[storage] Corrected 3Y-window fields (days_since_prior_high_3y / made_high_3y)")
+    except Exception as e:
+        print(f"[storage] fix_3y_window_fields failed: {e}")
 
 
 def _migrate_earnings_surprise_to_double(con) -> None:
@@ -999,14 +1196,19 @@ def _sub_val(indicators: dict, ind_id: str, sub_col: str) -> str:
 # ── Tech indicators ───────────────────────────────────────────────────────────
 
 def save_tech_indicators(ticker: str, as_of_date: str, fields: dict,
-                         is_finalized: bool = False) -> None:
+                         is_finalized: bool = False,
+                         asset_type: str = "stock") -> None:
     """
     Upsert a row into tech_indicators.
     `fields` is a flat dict matching column names (any subset; missing = NULL).
+    `asset_type` marks the row as 'stock' (default) or 'etf'. If `fields`
+    already carries asset_type it wins (so callers can override per-row).
     """
     now = datetime.now(CST)
     con = _conn()
     # Build column list dynamically from what's in `fields`
+    fields = dict(fields)
+    fields.setdefault("asset_type", asset_type)
     cols = list(fields.keys()) + ["ticker", "as_of_date", "is_finalized", "computed_at"]
     vals = list(fields.values()) + [ticker, as_of_date, is_finalized, now]
     placeholders = ", ".join(["?" for _ in vals])
@@ -1048,16 +1250,49 @@ def mark_tech_finalized(ticker: str, as_of_date: str) -> None:
 
 def get_tickers_with_stale_tech(min_date: str) -> list[str]:
     """
-    Return tickers whose latest as_of_date in tech_indicators is strictly
-    before min_date.  Used to detect cases where yfinance returned stale
-    data during a scan (is_finalized=TRUE but as_of_date behind the most
-    recent completed trading day).
+    Return tickers whose latest tech data is stale OR incomplete, i.e. either:
+
+      (a) latest as_of_date is strictly before min_date -- yfinance returned
+          stale data during a scan (as_of_date behind the most recent
+          completed trading day); or
+      (b) the latest row is a partial/broken compute: sma200 IS NULL despite
+          having >= 200 price_history rows. This catches the incremental
+          fast-path failure where the assembled compute DataFrame was too
+          shallow, leaving every long-window MA (sma50/150/200, ema200) NULL
+          while the as_of_date looks current. The >= 200-row guard excludes
+          genuinely young tickers (< 200 trading days), whose NULL sma200 is
+          correct and cannot be fixed by a re-scan.
+
+    Both feed the "Refresh Stale Data" button and the sidebar banner count, so
+    a re-scan repairs partial rows (their price_history is already deep, so the
+    fast path recomputes the MAs correctly).
+
+    STOCKS ONLY. ETF screener rows live in the same table (asset_type='etf')
+    and are refreshed by etf_fetcher, not the stock scan; counting them made
+    the banner read ~6,900 when ~1,270 stocks were stale (2026-10-01), and the
+    button then fed 5,600 ETFs into the stock scan. Callers should still
+    intersect with the active ticker list -- tickers dropped from tickers.txt
+    stay stale forever.
     """
     con = _conn()
     rows = con.execute(
-        "SELECT ticker FROM tech_indicators "
-        "GROUP BY ticker HAVING MAX(CAST(as_of_date AS TEXT)) < ? "
-        "ORDER BY ticker",
+        """
+        SELECT ticker FROM tech_indicators
+         WHERE COALESCE(asset_type, 'stock') <> 'etf'
+          GROUP BY ticker HAVING MAX(CAST(as_of_date AS TEXT)) < ?
+        UNION
+        SELECT ticker FROM (
+            SELECT ticker, sma200,
+                   ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY as_of_date DESC) AS rn
+            FROM tech_indicators
+             WHERE COALESCE(asset_type, 'stock') <> 'etf'
+        ) t
+        WHERE rn = 1 AND sma200 IS NULL
+          AND ticker IN (
+              SELECT ticker FROM price_history GROUP BY ticker HAVING COUNT(*) >= 200
+          )
+        ORDER BY ticker
+        """,
         [min_date],
     ).fetchall()
     return [r[0] for r in rows]
@@ -1127,6 +1362,16 @@ def get_tech_for_tickers(tickers: list[str]) -> dict[str, dict]:
     return {dict(zip(cols, r))["ticker"]: dict(zip(cols, r)) for r in rows}
 
 
+def get_etf_tickers() -> list[str]:
+    """Distinct tickers stored as ETFs (tech_indicators.asset_type='etf')."""
+    con = _conn()
+    rows = con.execute(
+        "SELECT DISTINCT ticker FROM tech_indicators "
+        "WHERE asset_type = 'etf' ORDER BY ticker"
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
 # ── Fundamentals ──────────────────────────────────────────────────────────────
 
 def save_fundamental(ticker: str, fetch_date: str, fields: dict) -> None:
@@ -1186,6 +1431,63 @@ def get_all_fundamentals_for_run(tickers: list[str]) -> dict[str, dict]:
     cols = [d[0] for d in con.execute(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_name = 'fundamentals' ORDER BY ordinal_position"
+    ).fetchall()]
+    return {dict(zip(cols, r))["ticker"]: dict(zip(cols, r)) for r in rows}
+
+
+# ── ETF profile (fund fundamentals) ────────────────────────────────────────────
+
+def save_etf_profile(ticker: str, fetch_date: str, fields: dict) -> None:
+    """Upsert a row into etf_profile. `fields` is a flat dict of any subset of
+    the etf_profile columns (missing = NULL)."""
+    now = datetime.now(CST)
+    cols = list(fields.keys()) + ["ticker", "fetch_date", "fetched_at"]
+    vals = list(fields.values()) + [ticker, fetch_date, now]
+    placeholders = ", ".join(["?" for _ in vals])
+    col_str = ", ".join(cols)
+    con = _conn()
+    con.execute(
+        f"INSERT OR REPLACE INTO etf_profile ({col_str}) VALUES ({placeholders})",
+        vals,
+    )
+
+
+def get_latest_etf_profile(ticker: str) -> dict | None:
+    """Latest etf_profile row for a ticker (or None)."""
+    con = _conn()
+    row = con.execute(
+        "SELECT * FROM etf_profile WHERE ticker = ? "
+        "ORDER BY fetch_date DESC LIMIT 1",
+        [ticker],
+    ).fetchone()
+    if row is None:
+        return None
+    cols = [d[0] for d in con.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'etf_profile' ORDER BY ordinal_position"
+    ).fetchall()]
+    return dict(zip(cols, row))
+
+
+def get_all_etf_profiles(tickers: list[str]) -> dict[str, dict]:
+    """Returns {ticker: latest_etf_profile_row} for the given tickers."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT e.* FROM etf_profile e "
+        f"INNER JOIN ("
+        f"  SELECT ticker, MAX(fetch_date) AS fd "
+        f"  FROM etf_profile WHERE ticker IN ({placeholders}) GROUP BY ticker"
+        f") latest ON e.ticker = latest.ticker AND e.fetch_date = latest.fd",
+        tickers,
+    ).fetchall()
+    if not rows:
+        return {}
+    cols = [d[0] for d in con.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_name = 'etf_profile' ORDER BY ordinal_position"
     ).fetchall()]
     return {dict(zip(cols, r))["ticker"]: dict(zip(cols, r)) for r in rows}
 
@@ -1390,7 +1692,16 @@ def get_detail_for_run(analysis_dt: str) -> dict:
 def get_all_summaries(
     tickers: list[str] | None = None,
     datetimes: list[str] | None = None,
+    latest_only: bool = False,
 ) -> list[dict]:
+    """Return analysis_runs rows (each as a dict, newest run_dt first).
+
+    latest_only=True keeps only each ticker's most recent run_dt via a
+    QUALIFY window -- the app's default view is latest-only, and the full
+    table is ~300 run_dts deep (100x more rows), so this avoids fetching and
+    then Python-deduping all of history on every rerun. Ignored when explicit
+    `datetimes` are requested (the historical view wants those exact runs).
+    """
     where_clauses = []
     params: list = []
     if tickers:
@@ -1402,9 +1713,14 @@ def get_all_summaries(
         where_clauses.append(f"run_dt IN ({placeholders})")
         params.extend(datetimes)
     where = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    qualify = ""
+    if latest_only and not datetimes:
+        qualify = ("QUALIFY ROW_NUMBER() OVER "
+                   "(PARTITION BY ticker ORDER BY run_dt DESC) = 1 ")
     con = _conn()
     rows = con.execute(
         f"SELECT *, run_dt AS analysis_datetime FROM analysis_runs {where} "
+        f"{qualify}"
         "ORDER BY run_dt DESC, ticker ASC",
         params,
     ).fetchall()
@@ -1812,6 +2128,64 @@ def get_price_history_range(tickers: list[str], start_date: str, end_date: str) 
     return result
 
 
+# ── Export reads (data export tab) ─────────────────────────────────────────────
+# start_date/end_date are ISO 'YYYY-MM-DD' or None (None = unbounded on that end).
+
+def get_price_history_ohlcv_range(ticker: str, start_date: str | None,
+                                   end_date: str | None) -> list[dict]:
+    """Full OHLCV rows for one ticker over a date range, oldest first."""
+    con = _conn()
+    q = ("SELECT CAST(date AS TEXT) AS date, open, high, low, close, adj_close, volume "
+         "FROM price_history WHERE ticker = ?")
+    params: list = [ticker]
+    if start_date:
+        q += " AND date >= ?"; params.append(start_date)
+    if end_date:
+        q += " AND date <= ?"; params.append(end_date)
+    q += " ORDER BY date"
+    rows = con.execute(q, params).fetchall()
+    cols = ["date", "open", "high", "low", "close", "adj_close", "volume"]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def get_tech_indicators_range(ticker: str, start_date: str | None,
+                               end_date: str | None) -> list[dict]:
+    """All computed indicator rows for one ticker over an as_of_date range,
+    oldest first (one row per trading day the ticker was scanned)."""
+    con = _conn()
+    q = "SELECT * FROM tech_indicators WHERE ticker = ?"
+    params: list = [ticker]
+    if start_date:
+        q += " AND as_of_date >= ?"; params.append(start_date)
+    if end_date:
+        q += " AND as_of_date <= ?"; params.append(end_date)
+    q += " ORDER BY as_of_date"
+    rows = con.execute(q, params).fetchall()
+    if not rows:
+        return []
+    cols = [d[0] for d in con.description]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def get_earnings_range(ticker: str, start_date: str | None,
+                        end_date: str | None) -> list[dict]:
+    """All earnings_history rows for one ticker over an earnings_date range,
+    oldest first."""
+    con = _conn()
+    q = "SELECT * FROM earnings_history WHERE ticker = ?"
+    params: list = [ticker]
+    if start_date:
+        q += " AND earnings_date >= ?"; params.append(start_date)
+    if end_date:
+        q += " AND earnings_date <= ?"; params.append(end_date)
+    q += " ORDER BY earnings_date"
+    rows = con.execute(q, params).fetchall()
+    if not rows:
+        return []
+    cols = [d[0] for d in con.description]
+    return [dict(zip(cols, r)) for r in rows]
+
+
 def get_all_earnings_with_null_extended() -> dict[str, list[dict]]:
     """Return {earnings_date: [row_dict, ...]} for ALL earnings_history records
     where any extended column is NULL and earnings_date/earnings_time are set.
@@ -1868,13 +2242,23 @@ def save_price_history(ticker: str, rows: list[tuple]) -> None:
 
     Args:
         ticker: ticker symbol
-        rows: list of (date_str, open, high, low, close, volume) or (date_str, close, volume) tuples
+        rows: list of (date_str, open, high, low, close, adj_close, volume),
+            (date_str, open, high, low, close, volume) [adj_close defaults
+            NULL], or legacy (date_str, close, volume) tuples
     """
     if not rows:
         return
     con = _conn()
-    if len(rows[0]) >= 6:
-        # Full OHLCV: (date, open, high, low, close, volume)
+    if len(rows[0]) >= 7:
+        # Full OHLCV + adj_close: (date, open, high, low, close, adj_close, volume)
+        con.executemany(
+            "INSERT OR REPLACE INTO price_history "
+            "(ticker, date, open, high, low, close, adj_close, volume) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(ticker, r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows],
+        )
+    elif len(rows[0]) >= 6:
+        # Full OHLCV, no adj_close: (date, open, high, low, close, volume)
         con.executemany(
             "INSERT OR REPLACE INTO price_history (ticker, date, open, high, low, close, volume) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2098,25 +2482,65 @@ def delete_backtest_run(run_id: str) -> None:
 
 def save_dashboard_snapshot(rows: list[dict]) -> None:
     """Upsert index_dashboard rows. Each dict: ticker, close, change_pct,
-    rsi_14 (None allowed), updated_at (CST datetime)."""
+    rsi_14 (None allowed), close_date/rsi_date (YYYY-MM-DD str or None,
+    the as-of date of each figure), updated_at (CST datetime)."""
     if not rows:
         return
     con = _conn()
     con.executemany(
-        "INSERT OR REPLACE INTO index_dashboard (ticker, close, change_pct, rsi_14, updated_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        [(r["ticker"], r.get("close"), r.get("change_pct"), r.get("rsi_14"), r["updated_at"]) for r in rows],
+        "INSERT OR REPLACE INTO index_dashboard "
+        "(ticker, close, change_pct, rsi_14, close_date, rsi_date, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(r["ticker"], r.get("close"), r.get("change_pct"), r.get("rsi_14"),
+          r.get("close_date"), r.get("rsi_date"), r["updated_at"]) for r in rows],
     )
 
 
 def get_dashboard_snapshot() -> dict[str, dict]:
-    """Return {ticker: {close, change_pct, rsi_14, updated_at}} for all
-    persisted dashboard tickers. Empty dict if never fetched."""
+    """Return {ticker: {close, change_pct, rsi_14, close_date, rsi_date,
+    updated_at}} for all persisted dashboard tickers. Empty dict if never
+    fetched."""
     con = _conn()
     rows = con.execute(
-        "SELECT ticker, close, change_pct, rsi_14, updated_at FROM index_dashboard"
+        "SELECT ticker, close, change_pct, rsi_14, CAST(close_date AS TEXT), "
+        "CAST(rsi_date AS TEXT), updated_at FROM index_dashboard"
     ).fetchall()
-    return {r[0]: {"close": r[1], "change_pct": r[2], "rsi_14": r[3], "updated_at": r[4]} for r in rows}
+    return {r[0]: {"close": r[1], "change_pct": r[2], "rsi_14": r[3],
+                   "close_date": r[4], "rsi_date": r[5], "updated_at": r[6]} for r in rows}
+
+
+def save_fx_rates(rows: list[dict]) -> None:
+    """Upsert fx_rates rows. Each dict: currency, rate_to_usd, updated_at
+    (CST datetime). rate_to_usd must already be normalized so
+    local_amount * rate_to_usd = usd_amount."""
+    if not rows:
+        return
+    con = _conn()
+    con.executemany(
+        "INSERT OR REPLACE INTO fx_rates (currency, rate_to_usd, updated_at) VALUES (?, ?, ?)",
+        [(r["currency"], r.get("rate_to_usd"), r["updated_at"]) for r in rows],
+    )
+
+
+def get_fx_rates() -> dict[str, float]:
+    """Return {currency: rate_to_usd} for all persisted currencies. Empty
+    dict if never fetched. Multiply a local-currency amount by the returned
+    rate to get USD."""
+    con = _conn()
+    rows = con.execute("SELECT currency, rate_to_usd FROM fx_rates").fetchall()
+    return {r[0]: r[1] for r in rows if r[1] is not None}
+
+
+def get_distinct_financial_currencies() -> list[str]:
+    """Return distinct non-USD, non-NULL financial_currency values currently
+    in the fundamentals table -- used by fx_rates.py to fetch exactly the
+    currencies actually in use rather than a hardcoded list."""
+    con = _conn()
+    rows = con.execute(
+        "SELECT DISTINCT financial_currency FROM fundamentals "
+        "WHERE financial_currency IS NOT NULL AND financial_currency != 'USD'"
+    ).fetchall()
+    return [r[0] for r in rows]
 
 
 def _pct(new_val, old_val) -> float | None:
@@ -2164,8 +2588,7 @@ def compute_returns_for_tickers(tickers: list[str]) -> dict[str, dict]:
                 PARTITION BY ticker ORDER BY date
                 ROWS BETWEEN 4 PRECEDING AND CURRENT ROW
             ) AS vol_5d_avg,
-            ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date DESC) AS rn_desc,
-            ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date ASC)  AS rn_asc
+            ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date DESC) AS rn_desc
         FROM price_history
         WHERE ticker IN ({placeholders})
     )
@@ -2196,10 +2619,18 @@ def compute_returns_for_tickers(tickers: list[str]) -> dict[str, dict]:
         MAX(CASE WHEN rn_desc = 505 THEN volume       END) AS v_2y,
         MAX(CASE WHEN rn_desc = 505 THEN close_5d_avg END) AS c5a_2y,
         MAX(CASE WHEN rn_desc = 505 THEN vol_5d_avg   END) AS v5a_2y,
-        MAX(CASE WHEN rn_asc  = 1   THEN close        END) AS c_3y,
-        MAX(CASE WHEN rn_asc  = 1   THEN volume       END) AS v_3y,
-        MAX(CASE WHEN rn_asc  = 5   THEN close_5d_avg END) AS c5a_3y,
-        MAX(CASE WHEN rn_asc  = 5   THEN vol_5d_avg   END) AS v5a_3y
+        -- 756 trading days back (252*3), following the exact same "N+1"
+        -- convention as every other window above (e.g. 2Y = 504+1 = 505).
+        -- PREVIOUSLY this was rn_asc = 1 (the OLDEST row for the ticker in
+        -- price_history) / rn_asc = 5 -- i.e. "whatever we happen to have
+        -- the least of", not "3 years ago". That only produced a correct
+        -- "3Y" reading because price_history's fetch window used to BE
+        -- ~3 years; now that the window is 10y, rn_asc=1 would silently
+        -- become a ~10Y reading while staying labeled "3Y".
+        MAX(CASE WHEN rn_desc = 757 THEN close        END) AS c_3y,
+        MAX(CASE WHEN rn_desc = 757 THEN volume       END) AS v_3y,
+        MAX(CASE WHEN rn_desc = 757 THEN close_5d_avg END) AS c5a_3y,
+        MAX(CASE WHEN rn_desc = 757 THEN vol_5d_avg   END) AS v5a_3y
     FROM daily
     GROUP BY ticker
     """
@@ -2225,8 +2656,7 @@ def compute_returns_for_tickers(tickers: list[str]) -> dict[str, dict]:
                 PARTITION BY ticker ORDER BY week_start
                 ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
             ) AS vol_4w_avg,
-            ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY week_start DESC) AS wn_desc,
-            ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY week_start ASC)  AS wn_asc
+            ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY week_start DESC) AS wn_desc
         FROM last_of_week
     )
     SELECT ticker,
@@ -2242,8 +2672,11 @@ def compute_returns_for_tickers(tickers: list[str]) -> dict[str, dict]:
         MAX(CASE WHEN wn_desc = 52 THEN vol_4w_avg   END) AS wv4a_12m,
         MAX(CASE WHEN wn_desc = 105 THEN close_4w_avg END) AS wc4a_2y,
         MAX(CASE WHEN wn_desc = 105 THEN vol_4w_avg   END) AS wv4a_2y,
-        MAX(CASE WHEN wn_asc  = 4  THEN close_4w_avg END) AS wc4a_3y,
-        MAX(CASE WHEN wn_asc  = 4  THEN vol_4w_avg   END) AS wv4a_3y
+        -- 156 weeks back (52*3) + 1, same convention as 2Y = 104+1 = 105.
+        -- Previously wn_asc = 4 ("4th oldest week") -- same bug class as
+        -- the daily rn_asc case above, see that comment.
+        MAX(CASE WHEN wn_desc = 157 THEN close_4w_avg END) AS wc4a_3y,
+        MAX(CASE WHEN wn_desc = 157 THEN vol_4w_avg   END) AS wv4a_3y
     FROM weekly
     GROUP BY ticker
     """
@@ -2468,6 +2901,176 @@ def get_price_history_max_date(tickers: list[str]) -> str | None:
         tickers,
     ).fetchone()
     return row[0] if row else None
+
+
+def get_price_history_max_dates(tickers: list[str]) -> dict[str, str]:
+    """Return {ticker: max_date_str} for tickers that already have price_history
+    rows. Tickers with no rows yet are simply absent from the result -- callers
+    use this to decide whether a full-history upload is needed (first fetch)
+    or only the recent tail (subsequent scans). One batched query per caller
+    batch, not one per ticker."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(MAX(date) AS TEXT) FROM price_history "
+        f"WHERE ticker IN ({placeholders}) GROUP BY ticker",
+        tickers,
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def get_price_history_close_at(tickers_dates: list[tuple[str, str]]) -> dict[tuple[str, str], float]:
+    """Return {(ticker, date_str): close} for the given (ticker, date) pairs
+    that exist in price_history. Used to detect retroactive data revisions
+    (e.g. a stock split, which restates a ticker's ENTIRE historical OHLC
+    series, not just recent days) before trusting a fast recent-tail-only
+    price_history re-upload. One batched query per caller batch."""
+    if not tickers_dates:
+        return {}
+    tickers = list({t for t, _ in tickers_dates})
+    dates   = list({d for _, d in tickers_dates})
+    placeholders_t = ", ".join(["?" for _ in tickers])
+    placeholders_d = ", ".join(["?" for _ in dates])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(date AS TEXT), close FROM price_history "
+        f"WHERE ticker IN ({placeholders_t}) AND date IN ({placeholders_d})",
+        tickers + dates,
+    ).fetchall()
+    return {(r[0], r[1]): r[2] for r in rows}
+
+
+def get_price_history_adj_close_at(tickers_dates: list[tuple[str, str]]) -> dict[tuple[str, str], float | None]:
+    """Return {(ticker, date_str): adj_close} for the given (ticker, date)
+    pairs that exist in price_history (value may be None for rows stored
+    before adj_close was tracked). Companion to get_price_history_close_at:
+    raw Close catches splits, but a dividend only restates the *adjusted*
+    series, so the fast path also has to compare adj_close before trusting
+    the older stored rows. One batched query per caller batch."""
+    if not tickers_dates:
+        return {}
+    tickers = list({t for t, _ in tickers_dates})
+    dates   = list({d for _, d in tickers_dates})
+    placeholders_t = ", ".join(["?" for _ in tickers])
+    placeholders_d = ", ".join(["?" for _ in dates])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(date AS TEXT), adj_close FROM price_history "
+        f"WHERE ticker IN ({placeholders_t}) AND date IN ({placeholders_d})",
+        tickers + dates,
+    ).fetchall()
+    return {(r[0], r[1]): r[2] for r in rows}
+
+
+def get_price_history_before(tickers: list[str], before_date: str,
+                              min_date: str | None = None) -> dict[str, list[tuple]]:
+    """Return {ticker: [(date_str, open, high, low, close, adj_close, volume), ...]}
+    for price_history rows with date < before_date (and, if given,
+    date >= min_date), ordered by date ascending. Used to assemble the
+    older portion of a fast-path ticker's indicator-computation DataFrame
+    (see fetch_and_store_bulk) -- the strict '<' boundary is deliberate so
+    concatenating with a check-window download starting at before_date
+    produces no duplicate/overlapping row. One batched query per caller
+    batch, not one per ticker."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    params: list = list(tickers) + [before_date]
+    date_cond = "date < ?"
+    if min_date is not None:
+        date_cond += " AND date >= ?"
+        params.append(min_date)
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(date AS TEXT), open, high, low, close, adj_close, volume "
+        f"FROM price_history WHERE ticker IN ({placeholders}) AND {date_cond} "
+        f"ORDER BY ticker, date",
+        params,
+    ).fetchall()
+    result: dict[str, list[tuple]] = {}
+    for ticker, date_str, o, h, l, c, ac, v in rows:
+        result.setdefault(ticker, []).append((date_str, o, h, l, c, ac, v))
+    return result
+
+
+def get_ticker_history_depth(tickers: list[str]) -> dict[str, str]:
+    """Return {ticker: earliest_date_str} for tickers that have already
+    completed a full-window technical download (see ticker_history_depth
+    DDL comment). Tickers absent from the result have never completed one
+    and must take the full-download path. One batched query per caller
+    batch, not one per ticker."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(earliest_date AS TEXT) FROM ticker_history_depth "
+        f"WHERE ticker IN ({placeholders})",
+        tickers,
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def save_ticker_history_depth(depth_map: dict[str, str]) -> None:
+    """Batched upsert of {ticker: earliest_date_str} after a successful
+    full-window download, marking those tickers eligible for the fast
+    (incremental-download) path on subsequent scans."""
+    if not depth_map:
+        return
+    con = _conn()
+    now = datetime.now(CST).isoformat()
+    con.executemany(
+        "INSERT OR REPLACE INTO ticker_history_depth (ticker, earliest_date, updated_at) "
+        "VALUES (?, ?, ?)",
+        [(ticker, earliest, now) for ticker, earliest in depth_map.items()],
+    )
+
+
+def save_scan_skips(ticker_reasons: dict[str, str], skip_date: str) -> None:
+    """Batched upsert of tickers skipped during a scan (bulk download returned
+    no data) for skip_date. Lets the auto-scan poll treat them as 'attempted
+    today' so it stops relaunching a fresh scan for the same empty batch every
+    poll interval. See _DDL_SCAN_SKIP_LOG."""
+    if not ticker_reasons:
+        return
+    con = _conn()
+    con.executemany(
+        "INSERT OR REPLACE INTO scan_skip_log (ticker, skip_date, reason) VALUES (?, ?, ?)",
+        [(ticker, skip_date, reason) for ticker, reason in ticker_reasons.items()],
+    )
+
+
+def get_scan_skip_tickers(since_date: str) -> set[str]:
+    """Return tickers skipped on/after since_date. Used only by the auto-scan
+    poll's idempotency check (unioned with get_tickers_run_since) -- manual
+    Run Unseen/Stale buttons deliberately ignore this."""
+    con = _conn()
+    rows = con.execute(
+        "SELECT DISTINCT ticker FROM scan_skip_log WHERE skip_date >= ?",
+        [since_date],
+    ).fetchall()
+    return {r[0] for r in rows}
+
+
+def get_tickers_latest_tech_on(as_of_date: str) -> set[str]:
+    """Stock tickers whose NEWEST tech_indicators row is exactly `as_of_date`.
+
+    Called with the session BEFORE the latest one, this is "had a bar last
+    session but not this one" -- the signature of a transient Yahoo miss, as
+    opposed to a delisting (whose newest row keeps getting older). Used by the
+    auto-scan's stale retry so dead tickers are not retried forever."""
+    con = _conn()
+    rows = con.execute(
+        """
+        SELECT ticker FROM tech_indicators
+         WHERE COALESCE(asset_type, 'stock') <> 'etf'
+         GROUP BY ticker HAVING MAX(as_of_date) = CAST(? AS DATE)
+        """,
+        [as_of_date],
+    ).fetchall()
+    return {r[0] for r in rows}
 
 
 def get_trigger_period_returns(
