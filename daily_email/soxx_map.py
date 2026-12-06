@@ -315,7 +315,8 @@ def render_png(points: dict[str, dict], meta: dict[str, dict], session: str,
         ax.tick_params(labelsize=7.5, colors=MUTED, length=0)
         for sp in ax.spines.values():
             sp.set_visible(False)
-        ax.set_title(f"SOXX constituents · RSI vs distance from 52w high · {session}",
+        ax.set_title("SOXX constituents · RSI vs distance from 52w high"
+                     + (f" · {session}" if session else ""),
                      fontsize=9, color=INK, loc="left", pad=8)
 
         shape_h = [Line2D([], [], marker=mk, ls="", color=MUTED, markersize=5.5, label=n)
