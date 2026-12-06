@@ -65,10 +65,37 @@ def credentials_available() -> tuple[bool, str]:
     return True, ""
 
 
+def build_message(subject: str, html_body: str, text_body: str, recips: list[str],
+                  sender_name: str = "Market Close",
+                  inline_images: dict[str, bytes] | None = None) -> EmailMessage:
+    """The MIME message send_html() sends; separate so it can be tested offline."""
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = formataddr((sender_name, config.GMAIL_USER))
+    msg["To"] = ", ".join(recips)
+    msg["Date"] = formatdate(localtime=True)
+    msg.set_content(text_body)
+    msg.add_alternative(html_body, subtype="html")
+    if inline_images:
+        html_part = msg.get_payload()[-1]
+        for cid, data in inline_images.items():
+            html_part.add_related(data, maintype="image", subtype="png",
+                                  cid=f"<{cid}>", filename=f"{cid}.png",
+                                  disposition="inline")
+    return msg
+
+
 def send_html(subject: str, html_body: str, text_body: str,
               to: str | list[str] | None = None,
-              sender_name: str = "Market Close") -> str:
+              sender_name: str = "Market Close",
+              inline_images: dict[str, bytes] | None = None) -> str:
     """Send one multipart/alternative email. Returns the recipients, comma-joined.
+
+    inline_images: {content_id: png_bytes}, referenced from the HTML as
+    src="cid:<content_id>". They are attached as multipart/related parts of the
+    HTML alternative -- the only image form Gmail renders inline (it strips
+    inline SVG and data: URIs). Image bytes do not count toward Gmail's ~102 KB
+    clipping threshold, which applies to the HTML body.
 
     All recipients go on a single To header; smtplib derives the envelope from
     it, so a multi-address send is still one message and one SMTP transaction.
@@ -86,13 +113,7 @@ def send_html(subject: str, html_body: str, text_body: str,
     if not recips:
         raise MailError("no newsletter recipients configured")
 
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = formataddr((sender_name, config.GMAIL_USER))
-    msg["To"] = ", ".join(recips)
-    msg["Date"] = formatdate(localtime=True)
-    msg.set_content(text_body)
-    msg.add_alternative(html_body, subtype="html")
+    msg = build_message(subject, html_body, text_body, recips, sender_name, inline_images)
 
     try:
         with smtplib.SMTP_SSL(_SMTP_HOST, _SMTP_PORT, timeout=_TIMEOUT_S) as smtp:
