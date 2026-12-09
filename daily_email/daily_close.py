@@ -100,6 +100,29 @@ SCAN_CACHE = REPORTS_DIR / "scan_cache.json"
 SCAN_MIN_TICKERS = 2000
 SCAN_N = 10                 # rows per list
 SCAN_DVOL_CAP_MIN_PCT = 2.0  # "turnover > 2%/day" for the second list
+# Snapshot of the ETF screen (tech_indicators asset_type='etf' + etf_profile),
+# exported by app.py after every ETF fetch -- same reason as SCAN_CACHE.
+ETF_CACHE = REPORTS_DIR / "etf_cache.json"
+ETF_N = 10                  # rows per ETF list
+# List 1's universe is the ETF tab's "Liquid only" floor (app.py ETF_MIN_AUM /
+# ETF_MIN_AVG_VOLUME): EITHER $50M of assets OR 50k shares a day, and a fund
+# whose profile has neither figure passes. etfs.txt is the raw NASDAQ
+# directory (ETNs, CEFs and a long tail trading a few hundred shares a day), so
+# without it the top of a trend ranking is noise.
+ETF_LIQUID_MIN_AUM = 50e6
+ETF_LIQUID_MIN_AVG_VOLUME = 50e3
+# List 2, "sizeable": BOTH $1B of assets AND $10M a day of 20-day average
+# dollar volume (~600 funds) -- established funds you can trade size in.
+# AUM alone admits sleepy $1B bond ladders; dollar volume alone admits every
+# hot single-stock leveraged fund a month after launch.
+ETF_SIZEABLE_MIN_AUM = 1e9
+ETF_SIZEABLE_MIN_DVOL = 10e6
+# While the app's after-scan ETF refresh is on, the scan email waits for that
+# session's ETF data until this ET time, then sends with whatever it has
+# (labelled with its date). The refresh normally lands ~20 min after the stock
+# scan, so in practice the email moves from the 17:30 slot to 18:30.
+ETF_WAIT_UNTIL_ET = (19, 0)
+APP_PREFS = PROJECT_ROOT / "user_prefs.json"
 NARRATIVE_KEEP = 10          # sessions retained on disk
 NARRATIVE_CONTEXT = 3        # sessions fed into the prompt
 
@@ -503,6 +526,202 @@ def read_scan_cache() -> dict:
     except Exception:
         pass
     return {}
+
+
+# Leveraged / inverse detection for the ETF lists' label. Yahoo has no leverage
+# field, but its (Morningstar) category says "Trading--Leveraged Equity",
+# "Trading--Inverse Debt" etc. for ~440 of the ~3,700 liquid funds, so that is
+# trusted first. A stated multiple ("2X Long UNH") overrides a mis-filed
+# category ("Industrials"). Only a fund with NO category falls back to reading
+# the name, because names lie both ways: "Long/Short Equity", "Ultra Buffer",
+# "Ultra-Short Income" and "S&P Leveraged Loan" are not leveraged products.
+_MULTIPLE_RE = re.compile(r"(?<![\w.])-?\d(?:\.\d+)?x\b", re.IGNORECASE)
+_LEVERAGED_NAME_RE = re.compile(
+    r"(?<![\w.])-?\d(?:\.\d+)?x\b"
+    r"|\bultra(?:pro|short)\b|^proshares ultra\b"
+    r"|\b(?:leveraged|inverse|bear|short)\b",
+    re.IGNORECASE)
+# "Short" also names cash-like bond funds ("Short-Term Bond", "Short Duration",
+# "Ultrashort Fixed Income", "Short Muni") and long/short equity funds. Those
+# phrases are removed before the name is read.
+_NOT_LEVERAGED_RE = re.compile(
+    r"\blong[/ -]short\b"
+    r"|\b(?:ultra[- ]?short|short)(?:[- ](?:term|duration|maturity|horizon|dated))?"
+    r"[- ](?:term|duration|maturity|horizon|dated|bonds?|treasur(?:y|ies)|muni|"
+    r"municipal|fixed|income|government|credit|mortgage|high yield|corporate|"
+    r"investment|tips|inflation|cash)\b",
+    re.IGNORECASE)
+
+
+def is_leveraged(name: str | None, category: str | None = None) -> bool:
+    """Leveraged or inverse fund? Used to LABEL rows, never to filter them."""
+    name = name or ""
+    if category:
+        if re.search(r"leveraged|inverse", category, re.IGNORECASE):
+            return True
+        return bool(_MULTIPLE_RE.search(name))
+    if not name:
+        return False
+    return bool(_LEVERAGED_NAME_RE.search(_NOT_LEVERAGED_RE.sub(" ", name).strip()))
+
+
+def _stock_universe() -> set[str]:
+    """tickers.txt, the stock scan's universe. Seven names (ARCC, CSQ, GBDC,
+    MFIC, OCSL, PHYS, PSEC) sit in both it and etfs.txt; they are BDCs and
+    closed-end funds, not ETFs, so the ETF lists leave them out."""
+    try:
+        raw = (PROJECT_ROOT / "tickers.txt").read_text(encoding="utf-8")
+        return {t.strip().upper() for t in raw.replace("\n", ",").split(",") if t.strip()}
+    except Exception:
+        return set()
+
+
+def refresh_etf_cache(con, session: str | None = None) -> dict:
+    """Export the ETF screen to etf_cache.json. Returns the metadata.
+
+    Called by app.py after every ETF fetch (and before a manual send), for the
+    same reason as refresh_scan_cache: the app holds the only DuckDB
+    connection.
+
+    The export is ONE date's cohort, never each fund's latest row: a manual
+    fetch of 30 tickers would otherwise rank today's bars against yesterday's
+    for the other 3,700. The cohort date is the newest as_of_date (not after
+    `session`, so an intraday fetch never leaks in) holding at least half as
+    many funds as the most populous date, and every fund is read AT that date.
+    The trend score is recomputed with scoring.compute_trend_score(), exactly
+    as the ETF tab does, so the email and the screen agree.
+    """
+    import scoring
+
+    session = session or mc.last_completed_trading_day()
+    meta = {"as_of": mc.et_today().isoformat(), "session": session,
+            "exported_at": datetime.now(CST).strftime("%Y-%m-%d %H:%M CST"),
+            "close_date": None, "n_etfs": 0, "n_dates": {}, "rows": {}}
+    if con is None:
+        return meta
+    try:
+        counts = con.execute("""
+            SELECT CAST(as_of_date AS TEXT), COUNT(*) FROM (
+                SELECT ticker, MAX(as_of_date) AS as_of_date FROM tech_indicators
+                WHERE asset_type = 'etf' AND as_of_date <= CAST(? AS DATE)
+                GROUP BY ticker) GROUP BY 1
+        """, [session]).fetchall()
+        n_dates = {d: int(n) for d, n in counts if d}
+        if not n_dates:
+            log("  ETF export: no ETF rows in tech_indicators")
+            return meta
+        biggest = max(n_dates.values())
+        close_date = max(d for d, n in n_dates.items() if n * 2 >= biggest)
+        cur = con.execute("""
+            WITH p AS (
+                SELECT ticker, long_name, category, fund_family, expense_ratio,
+                       aum, avg_volume, CAST(fetch_date AS TEXT) AS profile_date
+                FROM etf_profile
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY fetch_date DESC) = 1
+            )
+            SELECT t.*, p.long_name AS p_long_name, p.category AS p_category,
+                   p.fund_family AS p_family, p.expense_ratio AS p_expense_ratio,
+                   p.aum AS p_aum, p.avg_volume AS p_avg_volume,
+                   p.profile_date AS p_profile_date
+            FROM tech_indicators t LEFT JOIN p ON t.ticker = p.ticker
+            WHERE t.asset_type = 'etf' AND t.as_of_date = CAST(? AS DATE)
+        """, [close_date])
+        names = [d[0] for d in cur.description]
+        raw_rows = cur.fetchall()
+    except Exception as exc:
+        log(f"WARN: ETF export query failed ({type(exc).__name__}: {exc}).")
+        return meta
+
+    stocks = _stock_universe()
+    out: dict[str, dict] = {}
+    for raw in raw_rows:
+        d = dict(zip(names, raw))
+        t = d["ticker"]
+        if t in stocks:
+            continue
+        score = scoring.compute_trend_score(d)
+        if score is None:
+            score = _safe(d.get("trend_score"))
+        name = d.get("p_long_name") or ""
+        out[t] = {
+            "name": name,
+            "category": d.get("p_category") or "",
+            "family": d.get("p_family") or "",
+            "expense_ratio": _safe(d.get("p_expense_ratio")),
+            "aum": _safe(d.get("p_aum")),
+            "avg_volume": _safe(d.get("p_avg_volume")),
+            "profile_date": d.get("p_profile_date"),
+            "dvol_20d": _safe(d.get("avg_dollar_vol_20d")),
+            "trend_score": _safe(score),
+            "pct_change": _safe(d.get("daily_pct_change")),
+            "px_5d": _safe(d.get("ret_5d")),
+            "px_3m": _safe(d.get("ret_60d")),
+            "px_1y": _safe(d.get("ret_252d")),
+            "from_high": _safe(d.get("pct_from_52w_high")),
+            "leveraged": is_leveraged(name, d.get("p_category")),
+        }
+
+    meta.update({"close_date": close_date, "n_etfs": len(out), "n_dates": n_dates,
+                 "rows": out})
+    try:
+        REPORTS_DIR.mkdir(exist_ok=True)
+        tmp = ETF_CACHE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(meta), encoding="utf-8")
+        tmp.replace(ETF_CACHE)
+        missing = sum(n_dates.values()) - len(raw_rows)
+        log(f"  ETF export: {len(out)} ETF(s) at close {close_date}"
+            + (f" ({missing} fund(s) with no row for that date left out)"
+               if missing else ""))
+    except Exception as exc:
+        log(f"WARN: could not write the ETF cache ({type(exc).__name__}: {exc}).")
+    return meta
+
+
+def read_etf_cache() -> dict:
+    """The exported ETF screen, or an empty shell. Never raises."""
+    try:
+        blob = json.loads(ETF_CACHE.read_text(encoding="utf-8"))
+        if isinstance(blob.get("rows"), dict):
+            return blob
+    except Exception:
+        pass
+    return {}
+
+
+def _read_app_prefs() -> dict:
+    try:
+        return json.loads(APP_PREFS.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def etf_wait_reason(etf_blob: dict, session: str,
+                    now: datetime | None = None,
+                    prefs: dict | None = None) -> str | None:
+    """Why the scan email should wait for the after-scan ETF refresh, or None.
+
+    Waits only when all of these hold: the app's auto-scan AND its after-scan
+    ETF refresh are both switched on (otherwise nothing is coming), the
+    exported ETF data predates `session`, it is still `session`'s own evening
+    in ET (a next-day catch-up never waits), and it is before
+    ETF_WAIT_UNTIL_ET. Past that the email goes with the older ETF data,
+    labelled -- a slow ETF refresh must never cost the stock lists.
+    """
+    prefs = _read_app_prefs() if prefs is None else prefs
+    if not prefs.get("auto_scan_enabled", True) or not prefs.get("etf_auto_refresh", True):
+        return None
+    close = (etf_blob or {}).get("close_date")
+    if close and close >= session:
+        return None
+    now = now or datetime.now(ET)
+    if now.date().isoformat() != session:
+        return None
+    if (now.hour, now.minute) >= ETF_WAIT_UNTIL_ET:
+        return None
+    h, m = ETF_WAIT_UNTIL_ET
+    return (f"waiting for the after-scan ETF refresh (ETF data "
+            f"{close or 'not exported yet'}, session {session}) -- "
+            f"sends without it from {h:02d}:{m:02d} ET")
 
 
 def load_prices_from_db(con, tickers: list[str], session: str) -> dict[str, dict]:
@@ -2297,8 +2516,59 @@ def scan_gate(blob: dict, session: str, force: bool = False) -> str | None:
     return None
 
 
+def _etf_is_liquid(r: dict) -> bool:
+    """app.py's _etf_liquid_universe rule: either floor suffices, and a fund
+    with neither figure known passes (unknown is not a reason to drop)."""
+    aum, vol = r.get("aum"), r.get("avg_volume")
+    if aum is None and vol is None:
+        return True
+    return ((aum or 0.0) >= ETF_LIQUID_MIN_AUM
+            or (vol or 0.0) >= ETF_LIQUID_MIN_AVG_VOLUME)
+
+
+def _etf_is_sizeable(r: dict) -> bool:
+    """Both floors, and unknown fails: "sizeable" is a positive claim."""
+    return ((r.get("aum") or 0.0) >= ETF_SIZEABLE_MIN_AUM
+            and (r.get("dvol_20d") or 0.0) >= ETF_SIZEABLE_MIN_DVOL)
+
+
+def select_etf_lists(blob: dict) -> tuple[list[dict], list[dict], int, int]:
+    """(top N liquid ETFs by trend score, top N sizeable ETFs, n liquid,
+    n sizeable). Ties break ticker-alphabetically, as in select_scan_lists."""
+    rows = []
+    for t, r in (blob.get("rows") or {}).items():
+        if r.get("trend_score") is None:
+            continue
+        rows.append({"ticker": t, **r})
+    rows.sort(key=lambda r: (-(r["trend_score"]), r["ticker"]))
+    liquid = [r for r in rows if _etf_is_liquid(r)]
+    sizeable = [r for r in rows if _etf_is_sizeable(r)]
+    return liquid[:ETF_N], sizeable[:ETF_N], len(liquid), len(sizeable)
+
+
+def _sessions_between(older: str, newer: str) -> int:
+    """Trading sessions after `older` up to and including `newer`."""
+    try:
+        return max(0, len(mc.get_trading_days(older, newer)) - 1)
+    except Exception:
+        return 0
+
+
+def build_etf_ctx(etf_blob: dict | None, session: str) -> dict:
+    """The ETF half of the scan email: both lists plus how current they are."""
+    etf_blob = etf_blob or {}
+    top, sizeable, n_liquid, n_sizeable = select_etf_lists(etf_blob)
+    close = etf_blob.get("close_date")
+    behind = _sessions_between(close, session) if close and close < session else 0
+    return {"etf_top": top, "etf_sizeable": sizeable,
+            "etf_n_liquid": n_liquid, "etf_n_sizeable": n_sizeable,
+            "etf_close_date": close, "etf_behind": behind,
+            "etf_exported_at": etf_blob.get("exported_at")}
+
+
 def build_scan_ctx(blob: dict, session: str, top: list[dict],
-                   liquid: list[dict], reasons: dict[str, list[str]]) -> dict:
+                   liquid: list[dict], reasons: dict[str, list[str]],
+                   etf_blob: dict | None = None) -> dict:
     """Assemble the scan report. Pure shaping -- no selection, no fetching.
 
     `top`/`liquid` come back from build_report already carrying quotes, 5d/3m/1y
@@ -2326,6 +2596,7 @@ def build_scan_ctx(blob: dict, session: str, top: list[dict],
         "close_date": blob.get("close_date"),
         "reasons": reasons,
         "subject": f"Daily Scan — {headline_date}",
+        **build_etf_ctx(etf_blob, session),
     }
 
 
@@ -2339,6 +2610,61 @@ def _scan_sections(ctx: dict) -> list[tuple[str, str, list[dict], str]]:
          f'20-day average dollar volume above {SCAN_DVOL_CAP_MIN_PCT:g}% of market cap',
          ctx["liquid"], ctx.get("tie_note_liquid", "")),
     ]
+
+
+def _etf_sections(ctx: dict) -> list[tuple[str, str, list[dict]]]:
+    """(heading, subtitle, rows) per ETF list, so HTML and text stay in step."""
+    close = ctx.get("etf_close_date") or "n/a"
+    return [
+        (f"3. Top {ETF_N} ETFs by Trend Score",
+         f'{ctx.get("etf_n_liquid", 0):,} ETFs with ≥ ${ETF_LIQUID_MIN_AUM/1e6:.0f}M '
+         f'assets or ≥ {ETF_LIQUID_MIN_AVG_VOLUME/1e3:.0f}k shares/day · close {close}',
+         ctx.get("etf_top") or []),
+        (f"4. Top {ETF_N} sizeable ETFs by Trend Score",
+         f'{ctx.get("etf_n_sizeable", 0):,} ETFs with ≥ ${ETF_SIZEABLE_MIN_AUM/1e9:.0f}B '
+         f'assets and ≥ ${ETF_SIZEABLE_MIN_DVOL/1e6:.0f}M/day traded '
+         f'(20-day average) · close {close}',
+         ctx.get("etf_sizeable") or []),
+    ]
+
+
+def _etf_stale_note(ctx: dict) -> str:
+    """Plain-text staleness warning, or "" when the ETF data is current."""
+    close = ctx.get("etf_close_date")
+    if not close:
+        return ("No ETF data has been exported yet -- run a fetch from the app's "
+                "ETF Screen tab.")
+    if ctx.get("etf_behind"):
+        n = ctx["etf_behind"]
+        return (f"ETF data is from {close}, {n} session{'s' if n != 1 else ''} "
+                f"before this report: the after-scan ETF refresh had not finished "
+                f"for {ctx['session']} when this was sent.")
+    return ""
+
+
+def _etf_table(rows: list[dict]) -> str:
+    cols = [("ETF", ""), ("Trend", "r"), ("Chg", "r"), ("Px 5d/3m/1y", "r"),
+            ("vs 52w hi", "r"), ("AUM", "r"), ("$Vol/day", "r")]
+    head = "".join(f'<th class="th {al}">{h}</th>' for h, al in cols)
+    body = []
+    for r in rows:
+        sub = _esc(r.get("name") or "")
+        if r.get("category"):
+            sub = f'{sub} &middot; {_esc(r["category"])}' if sub else _esc(r["category"])
+        if r.get("leveraged"):
+            sub += ' &middot; <b style="color:#b45309">leveraged/inverse</b>'
+        _fh = r.get("from_high")
+        body.append(
+            f'<tr><td class="tc"><span class="tk">{_esc(r["ticker"])}</span>'
+            + (f'<div class="sg">{sub}</div>' if sub else "") + '</td>'
+            f'<td class="tc r b">{r["trend_score"]:.1f}</td>'
+            f'<td class="tc r">{_pct_html(r.get("pct_change"))}</td>'
+            f'<td class="tc r">{_trio([r.get("px_5d"), r.get("px_3m"), r.get("px_1y")])}</td>'
+            f'<td class="tc r">{"&mdash;" if _fh is None else f"{_fh:+.0f}%"}</td>'
+            f'<td class="tc r">{_millify(r.get("aum"))}</td>'
+            f'<td class="tc r">{_millify(r.get("dvol_20d"))}</td></tr>')
+    return ('<table cellpadding="0" cellspacing="0" border="0">'
+            f'<tr>{head}</tr>{"".join(body)}</table>')
 
 
 def render_scan_html(ctx: dict) -> str:
@@ -2363,12 +2689,29 @@ def render_scan_html(ctx: dict) -> str:
             p.append(f'<div class="fn">{_esc(note)}</div>')
         p.append(_mover_rows(rows, ctx["reasons"], n_art))
 
+    _stale = _etf_stale_note(ctx)
+    for i, (title, sub, rows) in enumerate(_etf_sections(ctx)):
+        p.append(_h2(title, sub))
+        if i == 0 and _stale:
+            p.append('<div style="margin:6px 0 10px;padding:8px 10px;border:1px solid '
+                     '#d97706;border-radius:6px;background:#fffbeb;color:#92400e;'
+                     f'font-size:12.5px">&#9888; {_esc(_stale)}</div>')
+        if not rows:
+            p.append('<div class="nd">no ETFs met this screen</div>')
+            continue
+        p.append(_etf_table(rows))
+
     p.append(f'<div class="ft">'
              f'Scores are the tool\'s own 10-indicator composite (0&ndash;100), read '
              f'from the {_esc(str(ctx["run_dt_max"]))} scan &mdash; nothing is re-scanned '
              f'for this email. $Vol/Cap is the 20-day average dollar volume as a '
              f'percentage of market cap. 5d/3m/1y price is a spot change; volume '
              f'compares the window average against the preceding window. '
+             f'ETF Trend Score is the ETF Screen\'s 0&ndash;100 composite (MA '
+             f'alignment, momentum, relative strength vs SPY, RSI, distance below '
+             f'the 52-week high, volume trend); the ETF Chg is from the stored daily bars. '
+             f'"Leveraged/inverse" comes from the fund\'s category, or its name '
+             f'when it has none. '
              f'Headlines from Google News (last 48h). '
              f'Informational only &mdash; not investment advice.</div></div>'
              f'</body></html>')
@@ -2402,7 +2745,27 @@ def render_scan_text(ctx: dict) -> str:
                 L.append(f'         {i}. {reason}')
             for h in (r.get("news") or [])[:TEXT_ARTICLES]:
                 L.append(f'         - {h["title"]} ({h["publisher"]}, {_news_when_text(h)}) {h["link"]}')
+    _stale = _etf_stale_note(ctx)
+    for i, (title, sub, rows) in enumerate(_etf_sections(ctx)):
+        L += ["", title.upper(), sub, "-" * 46]
+        if i == 0 and _stale:
+            L.append(f"!! {_stale}")
+        if not rows:
+            L.append("no ETFs met this screen")
+            continue
+        for r in rows:
+            _ch = r.get("pct_change")
+            L.append(f'{r["ticker"]:<7}{r["trend_score"]:5.1f}  '
+                     f'{"" if _ch is None else f"{_ch:+7.2f}%"}  '
+                     f'{r.get("name") or ""}'
+                     + (" [leveraged/inverse]" if r.get("leveraged") else ""))
+            _px = [r.get("px_5d"), r.get("px_3m"), r.get("px_1y")]
+            L.append("         Px 5d/3m/1y "
+                     + " / ".join("--" if v is None else f"{v:+.0f}%" for v in _px)
+                     + f' · AUM {_millify(r.get("aum"))}'
+                     + f' · $Vol/day {_millify(r.get("dvol_20d"))}')
     L += ["", "Scores read from the tool's own scan; nothing re-scanned for this email.",
+          "ETF Trend Score: the ETF Screen's 0-100 composite.",
           "Informational only -- not investment advice."]
     return "\n".join(L)
 
@@ -2895,6 +3258,9 @@ def main() -> int:
                     help="skip the Daily Scan email (close report only)")
     ap.add_argument("--scan-only", action="store_true",
                     help="skip the close report (Daily Scan email only)")
+    ap.add_argument("--no-etf-wait", action="store_true",
+                    help="send the Daily Scan email without waiting for the "
+                         "after-scan ETF refresh (manual sends from the app)")
     args = ap.parse_args()
 
     if args.check_holdings:
@@ -2947,6 +3313,16 @@ def main() -> int:
 
     close_pending = _pending("close", not args.scan_only)
     scan_pending = _pending("scan", scan_reason is None)
+
+    # The scan email carries the ETF lists too. While the app's after-scan ETF
+    # refresh is on, hold it (not the close report) until that session's ETF
+    # data is exported or ETF_WAIT_UNTIL_ET passes. Still before any HTTP.
+    etf_blob = read_etf_cache()
+    if scan_pending and args.email and not args.force and not args.no_etf_wait:
+        _w = etf_wait_reason(etf_blob, last_done)
+        if _w:
+            scan_pending = False
+            scan_reason = _w
 
     if scan_reason and not args.no_scan:
         log(f"scan report: {scan_reason}")
@@ -3063,9 +3439,13 @@ def main() -> int:
         status = max(status, reports["close"]["exit_code"])
 
     if scan_pending:
+        # Re-read: the ETF refresh may have landed during the ~3 min build.
+        etf_blob = read_etf_cache() or etf_blob
         scan_ctx = build_scan_ctx(scan_blob, session,
                                   ctx["scan_top"], ctx["scan_liquid"],
-                                  ctx["reasons"])
+                                  ctx["reasons"], etf_blob=etf_blob)
+        if scan_ctx.get("etf_behind") or not scan_ctx.get("etf_close_date"):
+            log(f"scan report: {_etf_stale_note(scan_ctx)}")
         s_html, s_text = render_within_budget(scan_ctx, render_scan_html,
                                               render_scan_text, label="scan render")
         s_out = _archive("scan", s_html)

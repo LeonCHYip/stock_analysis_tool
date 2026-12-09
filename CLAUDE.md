@@ -66,7 +66,7 @@ config.py       ← Loads .env; exposes FMP_API_KEY (currently unused)
 |------|------|
 | `app.py` | Streamlit UI — very large; contains all tab rendering, column group definitions (`VALUE_COL_GROUPS`), and user preference persistence (`user_prefs.json`) |
 | `storage.py` | DuckDB persistence layer. All active tables live here. Public API intentionally mirrors `db.py` to ease the migration. |
-| `technical_fetcher.py` | Downloads 3 years of OHLCV via `yf.download`, computes the full extended indicator set (RSI, MACD, BBands, ATR, ADX, Stochastic, EMA, Donchian, CMF, A/D, realised vol, max drawdown, gaps, rolling streaks), and stores to `tech_indicators`. Sets `is_finalized` based on whether NYSE has closed today. |
+| `technical_fetcher.py` | Downloads 3 years of OHLCV via `yf.download`, computes the full extended indicator set (RSI, MACD, BBands, ATR, ADX, Stochastic, EMA, Donchian, CMF, A/D, realised vol, max drawdown, gaps, rolling streaks), and stores to `tech_indicators`. Sets `is_finalized` based on whether NYSE has closed today. Incremental: verified tickers download a 60-day window and are assembled with stored `price_history`; splits and dividends are reconciled first (`check_window`, see *Price history: splits and dividends*). |
 | `fundamental_fetcher.py` | Two HTTP calls per ticker: (1) Yahoo `quoteSummary` for market cap, forward PE, P/B, margins, sector, next earnings date, insider activity; (2) Yahoo `fundamentals-timeseries` for quarterly/annual EPS, revenue and statement history. Yahoo has been emptying timeseries types without an error since Nov 2026; EPS, revenue and EBITDA are now filled from equivalents (see *Yahoo removes timeseries fields silently*). Stores to `fundamentals`. |
 | `earnings_fetcher.py` | Scrapes Finviz `/calendar/earnings` per trading day (page 1 via the JSON API since the HTML stopped embedding it, Oct 2026). Stores EPS estimates/actuals/surprises and 1D price reactions to `earnings_history`. Also computes extended post-earnings metrics (5D px/vol, rolling averages) from `price_history`. |
 | `indicators.py` | Pure scoring logic — no I/O. Takes `tech` + `fund` + `peer_data` dicts, returns `{T1..F6: {pass: "PASS/PARTIAL/FAIL/NA", detail: {...}}}`. |
@@ -276,6 +276,40 @@ means the format changed again. To backfill: delete those 0-count log rows, then
 `earnings_fetcher.py --daily --lookback N` (Oct 29–Dec 4 restored 3,637 rows on 2026-12-05).
 Finviz's EPS feeds the quarterly-EPS override in `fundamental_fetcher.py`, so a dead scraper also
 leaves recent reporters' EPS a quarter stale.
+
+### Price history: splits and dividends (`technical_fetcher.py`)
+`yf.download(auto_adjust=False)` returns two closes that Yahoo restates
+differently: a **split** restates Close/OHLC/Volume for every earlier day, a
+**dividend** (or ETF distribution) restates only Adj Close for every earlier
+day, by one factor (1 − D/prior close). Indicators are computed on Adj Close,
+and both the stock scan and the ETF fetch assemble stored rows with a fresh
+60-day window. The old revision check compared Close only, so it caught splits
+but never dividends, and tail-only writes then left stored adj_close one factor
+high per missed dividend (Dec 2026: T, VZ, PFE, O 1.1–1.6% high for every row
+older than ~2 months; JEPI/AGG/HYG with two steps) — a fake price step at the
+window boundary that leaked into SMA150/200, 52w highs, 6–12m returns and T1.
+
+`check_window()` now compares the fresh window with the stored rows it
+overlaps: a Close mismatch at the last stored date (split/revision) or anything
+inconclusive -> full download and rewrite, after `reanchor_before_full_rewrite`
+rescales the stored rows OLDER than the download window (price × the close
+factor, volume ÷ it, adj × the adj factor) so the whole history stays on one
+basis; an Adj Close-only change -> `storage.reanchor_price_history_before`
+multiplies the stored adj_close older than the anchor by fresh/stored, then the
+fast path writes the whole fresh window (a dividend inside it restated its
+earlier rows too). Tolerances: `_ADJ_ABS_TOL`/`_ADJ_REL_TOL` (stored prices are
+rounded to 4 dp; Yahoo's adj wobbles ~1e-7 between downloads); factors outside
+`_FACTOR_SANE` take the full download. Re-anchoring is exact only if the older
+rows are consistent with each other, which histories written by the old code
+are not — hence **`ADJ_BASELINE_SINCE`** (2026-12-09): a ticker whose
+`ticker_history_depth.updated_at` predates it gets one full rewrite, capped at
+`_BASELINE_PER_BATCH` (30) per 100-ticker batch in the stock scan (~0.85 s
+each, ~10 min a scan for ~3 scans; the ETF fetch does all of them on its first
+run). Verified on a DB copy: after re-anchor or baseline, stored close/adj_close
+match a fresh 10-year download to ~1e-5 and volume exactly, including a
+simulated 2:1 split. Tests: `tests/test_price_sync.py`.
+`save_price_history` inserts a ticker's rows as one registered DataFrame
+(`INSERT OR REPLACE … SELECT`), ~5–10 ms instead of ~2.9 ms a row.
 
 ### yfinance Rate Limiting
 The fundamental fetcher retries with delays `[5, 10, 20]` seconds on 401/rate-limit responses. The VPN switcher (`vpn_switcher.py`) can rotate the Mullvad exit node between batch groups to avoid IP-level blocks. It is optional and silently skips if `mullvad` is not in PATH.
@@ -496,6 +530,32 @@ per-report key.
 `--no-scan` / `--scan-only` exist for testing. The plist is unchanged: both reports are
 idempotent per session, so the existing five slots handle them.
 
+**The scan email also carries two ETF lists** (sections 3 and 4), from
+`reports/etf_cache.json`, which app.py writes after every ETF fetch and before a
+manual send (`refresh_etf_cache`, same reason as `scan_cache.json`). The export
+is ONE date's cohort — the newest `as_of_date` not after the session that holds
+at least half as many funds as the most populous date, every fund read AT that
+date — so a 30-ticker manual fetch cannot rank today's bars against
+yesterday's for the other 3,700. The Trend Score is recomputed with
+`scoring.compute_trend_score()`, as the ETF tab does. The 7 names in both
+`tickers.txt` and `etfs.txt` (BDCs/CEFs) are left out. List 1: top
+`ETF_N` (10) by trend score among funds passing the tab's liquidity floor
+(≥ $50M AUM or ≥ 50k shares/day; unknown passes). List 2, "sizeable": ≥ $1B AUM
+**and** ≥ $10M/day 20-day average dollar volume (~800 funds); AUM alone admits
+sleepy bond ladders, dollar volume alone every month-old single-stock leveraged
+fund. Leveraged/inverse funds are **labelled, not dropped** (`is_leveraged`:
+the Morningstar category "Trading--Leveraged/Inverse …" first, a stated "2X" in
+the name overriding a mis-filed category, the name alone only when there is no
+category — names lie both ways: "Long/Short Equity", "Ultra-Short Income").
+
+**The scan email waits for the session's ETF data until 19:00 ET**
+(`etf_wait_reason`, `ETF_WAIT_UNTIL_ET`) — only while the app's auto-scan and
+after-scan ETF refresh are both on, only on the session's own evening, never
+with `--force`, and never for the close email. The refresh lands ~20 min after
+the stock scan, so in practice the scan email moves from the 17:30 slot to
+18:30; past 19:00 it goes with the older ETF data under an amber "ETF data is
+from …" note. Manual sends from the sidebar pass `--no-etf-wait`.
+
 **Daily % change comes from the quote endpoint, never the daily bars.**
 `v7/finance/quote`'s `regularMarketChangePercent` carries the exchange's own previous close.
 yfinance's historical array publishes a session's bar with a NULL close for hours and has been
@@ -545,42 +605,57 @@ is printed in the newsletter footer.
 
 ### ETF Screen
 
-**The ETF fetch is MANUAL only.** The only trigger is the Fetch button in the tab
-(blank ticker box = the whole `etfs.txt` universe, ~5,700 names). `_auto_scan_poll`
-at 16:30 ET reads `tickers.txt` only, `_auto_stale_retry` likewise, and the
-newsletter never touches ETFs — so `asset_type='etf'` rows are exactly as stale as
-the last click, and nothing surfaces that staleness but the tab's own "Latest
-close date only" checkbox.
+**The ETF fetch runs after the daily stock scan (and on the Fetch button).**
+`_auto_etf_refresh` (app.py) is reached only from `_auto_scan_poll`'s "already
+done" branch, after `_auto_stale_retry`, so it starts once the session's stock
+scan is complete and nothing else is running. It fetches the liquid universe
+(`_etf_liquid_universe`, ~3,700 of `etfs.txt`'s ~5,700) under the
+`_ETF_FETCH_STATE` key `"auto"`, at most `_AUTO_ETF_MAX_ATTEMPTS` (2) times per
+session 30 min apart (`scan_state.AUTO_ETF`), and counts as done once 90% of
+that universe has a row for the session (~20–30 funds a day return nothing).
+The scan worker runs the poll the moment a scan ends
+(`_auto_scan_poll_serialised("post-scan")`) instead of waiting for the next
+5-minute tick; `scan_state.AUTO_POLL_LOCK` keeps that and the scheduler from
+launching twice. Sidebar toggle "Refresh ETFs after the daily scan" (pref
+`etf_auto_refresh`, default on). The ETF tab shows the auto run's progress and
+a "Stop auto refresh" button. **Every** ETF fetch ends by exporting
+`daily_email/reports/etf_cache.json` for the Daily Scan email's ETF lists.
 
-**What makes the fetch slow, measured (Oct 2026).** A full-universe run was
-5h36m for 5,692 tickers — 346s per 100-ticker batch, 3.46 s/ticker, stable across
-every batch. The split: bulk OHLCV download 0.64 s/ticker (18%), indicator
-computation **0.03 s (1%)**, `save_price_history` full re-upload ~1.1 s (~32%),
-fund profile 2 serial Yahoo calls ~1.6 s (~46%). **Do not optimise the indicator
-math** — it is 32 ms of 2,820 ms. The two big items were both work already done:
+**Speed (Dec 2026).** The Nov 24 fetch of the liquid universe took 2h39m
+(3,717 names, 2.57 s/ticker): ~65% fund profiles (2 serial Yahoo calls,
+~1.65 s), ~20% the price download, most of the rest row-by-row `price_history`
+upserts (~2.9 ms a row). Now ~15 min a day plus ~7 min on days when 250
+profiles are due:
 
-* `price_history` was re-uploaded in full, ~1,006 rows per ticker per run, even
-  when no stored bar had changed (a 1,006-row `INSERT OR REPLACE` benchmarks at
-  1.1 s). Now only the new tail is written, gated by
-  `technical_fetcher._price_history_needs_full_reupload` — the same revision
-  check the stock scan uses, which compares the freshly downloaded raw Close at
-  the last stored date against what is stored and demands a full re-upload on
-  any mismatch (a split restates the whole series) or any inconclusive case.
-  Two batched reads per batch (`get_price_history_max_dates`,
-  `get_price_history_close_at`); if either read raises, the code logs it and
-  falls back to full uploads, i.e. exactly the old behaviour.
-* the fund profile was re-fetched for every ticker every run. Expense ratio,
-  category, family, AUM, trailing returns, asset-class splits and holdings move
-  quarterly at most, so `profile_max_age_days` (default 7, UI-settable, 0 =
-  always) skips any `etf_profile` row younger than that. `_SkipProfile` is its
-  own exception class for the same reason as `_Stopped`: a skip must not be
-  counted as a profile failure. **Caveat:** `NAV` and `Avg Volume` are profile
-  columns and therefore go up to a week stale; everything else on the screen is
-  derived from the bars.
+* **Downloads are parallel**: `_DL_WORKERS` (4) `Ticker.history()` calls on the
+  persistent `yf_session.get_fund_pool` threads, the batch holding
+  `YF_DL_LOCK`; any failure falls back to the old serial `yf.download`
+  (`download_fallback` in the results). Only `yf.download` crosses results
+  between concurrent calls (its `multi.py` module globals); `Ticker.history`
+  does not. Parallelism is the lever because Yahoo's per-request latency (a
+  fresh TLS handshake each, `FORBID_REUSE`) dominates the payload — serially
+  one month of bars costs ~90% of four years.
+* **Downloads are incremental**: a ticker with a verified stored history
+  (`ticker_history_depth`, synced since `ADJ_BASELINE_SINCE`) downloads only
+  the last `_CHECK_WINDOW_DAYS` (60) and is assembled with the stored rows; a
+  ticker whose bar for the session was already computed after the close
+  downloads nothing (`already_current` — a re-run after Stop). Splits and
+  dividends are handled exactly as in the stock scan (see *Price history:
+  splits and dividends*); `full_reasons` says why each full download happened.
+* **Profiles are refetched only when older than `_PROFILE_MAX_AGE_DAYS` (30)**,
+  at most `_PROFILE_MAX_PER_RUN` (250) per run, missing first then oldest, so a
+  cohort that ages out together spreads over ~15 runs (`profile_deferred`).
+  The tab's "Refetch fund profile after" defaults to 30; 0 = all, no cap.
+  `NAV` and `Avg Volume` are profile columns and so can be up to 30 days old.
+* `save_price_history` writes a ticker's rows in one statement.
 
-Both report what they saved (`profile_skipped`, `history_tail_only`,
-`history_full`, `history_rows`) in the run log, the heartbeat and the UI, so a
-fast run is legible as fast-because-cached rather than fast-because-broken.
+Measured on a copy of the DB: 216 ETFs incremental in 49 s (0.23 s/ticker),
+stored history then identical to a fresh download (max adj_close error 1.6e-5).
+**Do not optimise the indicator math** — ~40 ms a ticker. The run log, the
+heartbeat and the UI report `already_current`, `history_tail_only`,
+`history_full` (+ `full_reasons`), `dividend_reanchored`, `profile_skipped`
+and `profile_deferred`, so a fast run is legible as fast-because-cached rather
+than fast-because-broken.
 
 **The fetch queue has a liquidity floor** (`ETF_MIN_AUM` $50M / 
 `ETF_MIN_AVG_VOLUME` 50k shares, either one suffices), applied by
@@ -599,8 +674,9 @@ cannot be read, everything is fetched.
 and `_start_etf_fetch`, so whichever starts first wins. They share the single
 `YF_DL_LOCK` and the single DuckDB writer, so running both turns two slow jobs
 into two much slower ones and what actually breaks is the 17:30 ET newsletter
-scan gate (`SCAN_MIN_TICKERS`). This matters because a full ETF run takes hours:
-one started mid-afternoon is still going when the 16:30 ET auto-scan fires.
+scan gate (`SCAN_MIN_TICKERS`). A full ETF run used to take hours, so one
+started mid-afternoon was still going when the 16:30 ET auto-scan fired; the
+after-scan refresh is ordered behind the scan for the same reason.
 It is a dedicated flag rather than reusing `PROC_SCAN` because ~10 sites read
 `PROC_SCAN` expecting a stock-scan shape (`progress`, `pause_event`,
 `stop_event`, `analysis_dt`, `thread`). `_auto_stale_retry` needs its own copy
@@ -676,10 +752,10 @@ PSEC`) sit in **both** `tickers.txt` and `etfs.txt`, and `tech_indicators` is PK
 `(ticker, as_of_date)` with `INSERT OR REPLACE`, so whichever fetcher ran last owns
 the row and flips `asset_type` — dropping them from `get_etf_tickers()` after a
 stock scan and from `get_tickers_with_stale_tech()` after an ETF fetch. The score
-also has no leverage/inverse or liquidity awareness, so SOXL/TQQQ structurally
-dominate the momentum and RS sub-scores and a near-untradeable micro-ETF ranks
-beside QQQ. `_ETF_FETCH_STATE` lives in `app.py`, not `scan_state.py`, so a
-Streamlit restart orphans a running fetch thread.
+also has no leverage/inverse awareness, so leveraged single-stock and inverse
+funds structurally dominate the momentum and RS sub-scores (8 of the top 10
+liquid ETFs on 2026-11-24). The Daily Scan email labels them but does not
+drop them; its second list's $1B/$10M-a-day floor is what keeps it clean.
 
 
 ### Status-change log (read by ~/Code/trade_journal)

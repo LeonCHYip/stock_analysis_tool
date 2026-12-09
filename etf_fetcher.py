@@ -12,15 +12,30 @@ For each ETF ticker this:
      fundamentals (expense ratio, AUM, category, yield, trailing returns,
      asset-class splits, sector weights, top holdings) in etf_profile.
 
-Two things are deliberately NOT redone every run, because measuring a 5h36m
-full-universe run (5,692 tickers, 3.46 s/ticker) attributed ~78% of it to work
-that had already been done:
-  * price_history was re-uploaded in full -- ~1,006 rows per ticker, ~1.1s of
-    DuckDB upsert -- even when not a single stored bar had changed. Now only the
-    new tail is written, gated by technical_fetcher's revision check.
-  * the fund profile was re-fetched per ticker (2 serial Yahoo calls, ~1.6s).
-    Now skipped while the stored row is younger than _PROFILE_MAX_AGE_DAYS.
-Indicator computation is NOT a target: it benchmarks at 32 ms per ticker, 1%.
+Where the time goes, and what each run therefore avoids (measured Dec 2026 on
+the 3,717-name liquid universe; the Nov 24 run took 2h39m = 2.57 s/ticker):
+  * fund profile, 2 serial Yahoo calls, ~1.65 s/ticker (~65%). Expense ratio,
+    category, holdings etc. move quarterly at most, so a profile is refetched
+    only once it is older than _PROFILE_MAX_AGE_DAYS, at most
+    _PROFILE_MAX_PER_RUN per run, oldest first -- a daily run refreshes a slice
+    instead of every fund on the first run after the age limit.
+  * price download, ~0.4-0.55 s/ticker serial (~20%). Yahoo's per-request
+    latency (a fresh TLS handshake each, see yf_session FORBID_REUSE) dominates,
+    not the payload: serially, 1 month of bars costs ~90% of 4 years. So the
+    download is PARALLEL (_DL_WORKERS persistent pool threads, ~0.1 s/ticker)
+    and INCREMENTAL on top of that: a ticker with a verified stored history
+    downloads only the last _CHECK_WINDOW_DAYS (~25% less in parallel) and
+    tickers whose finalized bar for the session is already stored download
+    nothing at all (re-runs after Stop).
+  * DuckDB writes. price_history used to be upserted row by row (~2.9 ms a
+    row); storage.save_price_history now inserts the frame in one statement.
+Indicator computation is NOT a target: ~40 ms per ticker.
+
+Splits and dividends: technical_fetcher.check_window compares the fresh window
+with the stored rows it overlaps. A changed raw close (split / revision) sends
+the ticker to a full 4-year download and rewrite; a changed adj_close
+(dividend or distribution) rescales the older stored adj_close by the same
+factor Yahoo applied, so stored history always matches a fresh download.
 
 ETF *technicals* share the tech_indicators table with stocks (an ETF is just
 another ticker); ETF *fundamentals* live in the separate etf_profile table
@@ -37,6 +52,7 @@ import logging
 import threading
 import time
 import traceback
+from concurrent.futures import as_completed
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -44,13 +60,16 @@ import pandas as pd
 import yfinance as yf
 
 import storage
-from yf_session import YF_SESSION, YF_DL_LOCK, close_thread_curl
+from yf_session import YF_SESSION, YF_DL_LOCK, close_thread_curl, get_fund_pool
 from market_calendar import (
     nyse_close_passed_today, get_last_trading_day_before_today, et_today,
+    is_market_open_now, last_completed_trading_day,
 )
 from technical_fetcher import (
     _compute_all_indicators, compute_benchmark_rs, _safe, _extract_price_rows,
-    _price_history_needs_full_reupload,
+    _assemble_price_df, check_window, reanchor_before_full_rewrite,
+    ADJ_BASELINE_SINCE, _CHECK_WINDOW_DAYS, _MIN_ASSEMBLED_ROWS,
+    _DEEP_HISTORY_MIN_DAYS,
 )
 # The trend score lives in scoring.py (pure, no I/O) so app.py can compute it at
 # READ time without importing this module and its yfinance/fetch stack. Re-
@@ -90,9 +109,28 @@ _BATCH_SIZE = 100
 _LOG_EVERY = 25
 # Fund fundamentals (expense ratio, category, family, AUM, trailing returns,
 # asset-class splits, sector weights, holdings) move quarterly at most, but were
-# re-fetched for every ticker on every run: 2 serial Yahoo calls each, ~46% of a
-# measured 5h36m full-universe run. Skip any profile younger than this.
-_PROFILE_MAX_AGE_DAYS = 7
+# re-fetched for every ticker on every run: 2 serial Yahoo calls each, ~65% of
+# the Nov 2026 run. Skip any profile younger than this. Was 7 days, which never
+# saved anything: runs were manual and >7 days apart, so every profile was due
+# every time. AUM and average volume drift within a month, but only feed the
+# $50M / 50k liquidity floor and the email's $1B "sizeable" cut, where a few
+# weeks' drift moves a handful of funds.
+_PROFILE_MAX_AGE_DAYS = 30
+# Hard cap on profile refetches per run, oldest first (missing first of all).
+# Keeps a daily run short even when a whole cohort of profiles ages out on the
+# same day -- e.g. every profile fetched by one full run turns 30 days old
+# together. ~250 x 1.65 s = ~7 min; the rest are picked up on later runs.
+# 0 = no cap. profile_max_age_days=0 (the tab's "always refetch") ignores it too.
+_PROFILE_MAX_PER_RUN = 250
+# Parallel price downloads: persistent pool threads (yf_session.get_fund_pool --
+# never short-lived threads, see the curl notes there), each running
+# Ticker.history(). Measured on 100 ETFs: 43 s serial yf.download vs ~11 s with
+# 4 workers, identical Close/Volume. Ticker.history does not touch the module
+# globals that made two CONCURRENT yf.download() calls cross their results; the
+# batch still holds YF_DL_LOCK so no other price download runs alongside.
+_DL_WORKERS = 4
+# Per-ticker retry ladder for the parallel download (rate limits only).
+_DL_RETRY_DELAYS = [3, 8, 20]
 # Profile fetches hit Yahoo once or twice per ticker and get rate-limited well
 # before a 5,600-name universe is done. Same ladder as fundamental_fetcher.
 _RETRY_DELAYS = [5, 10, 20]
@@ -288,6 +326,8 @@ def _adj_close(df: pd.DataFrame) -> pd.Series:
 
 
 def _download_batch(tickers: list[str], start: str, end: str, log) -> pd.DataFrame:
+    """Serial yf.download -- the original path, kept as the fallback for any
+    ticker the parallel pass could not fetch."""
     with YF_DL_LOCK:
         return yf.download(
             tickers=tickers, start=start, end=end, group_by="ticker",
@@ -295,10 +335,159 @@ def _download_batch(tickers: list[str], start: str, end: str, log) -> pd.DataFra
         )
 
 
+def _normalize_history(df: "pd.DataFrame | None") -> "pd.DataFrame | None":
+    """Ticker.history() frame -> the shape yf.download() produces: tz-naive
+    midnight index, one row per date, ascending. None if there is no close."""
+    if df is None or getattr(df, "empty", True) or "Close" not in df.columns:
+        return None
+    out = df.copy()
+    idx = pd.DatetimeIndex(out.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    out.index = idx.normalize()
+    out = out[~out.index.duplicated(keep="last")].sort_index()
+    if out["Close"].isna().all():
+        return None
+    return out
+
+
+def _is_transient_dl(exc: Exception) -> bool:
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return ("ratelimit" in name
+            or any(m in msg for m in _RATE_LIMIT_MARKERS)
+            or any(m in msg for m in ("timed out", "timeout", "connection",
+                                      "curl", "reset by peer", "502", "503")))
+
+
+def _history_one(ticker: str, start: str, end: str,
+                 stop_event: "threading.Event | None"):
+    """(ticker, frame | None, error | None). Runs on a persistent pool thread.
+    Retries rate limits / network errors; an empty answer is returned as an
+    error at once (the serial fallback gets a second look at it)."""
+    last: Exception | None = None
+    for delay in _DL_RETRY_DELAYS + [None]:
+        if stop_event is not None and stop_event.is_set():
+            return ticker, None, "stopped"
+        try:
+            raw = yf.Ticker(ticker, session=YF_SESSION).history(
+                start=start, end=end, interval="1d", auto_adjust=False,
+                actions=True, raise_errors=True)
+            df = _normalize_history(raw)
+            if df is None:
+                return ticker, None, "no price data"
+            return ticker, df, None
+        except Exception as e:
+            last = e
+            if delay is None or not _is_transient_dl(e):
+                break
+            _sleep(delay, stop_event)
+    return ticker, None, f"{type(last).__name__}: {last}"
+
+
+def _download_parallel(jobs: dict[str, str], end: str,
+                       stop_event: "threading.Event | None"
+                       ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """jobs = {ticker: start_date}. Returns (frames, errors). Holds YF_DL_LOCK
+    for the whole pass so no other price download runs alongside it; the pool
+    workers themselves never take the lock (that would deadlock)."""
+    frames: dict[str, pd.DataFrame] = {}
+    errors: dict[str, str] = {}
+    if not jobs:
+        return frames, errors
+    pool = get_fund_pool(_DL_WORKERS)
+    with YF_DL_LOCK:
+        futs = {pool.submit(_history_one, t, s, end, stop_event): t
+                for t, s in jobs.items()}
+        for fut in as_completed(futs):
+            t = futs[fut]
+            try:
+                _t, df, err = fut.result()
+            except Exception as e:                    # pragma: no cover
+                df, err = None, f"{type(e).__name__}: {e}"
+            if df is not None:
+                frames[t] = df
+            else:
+                errors[t] = err or "no price data"
+    return frames, errors
+
+
+def _download_serial(jobs: dict[str, str], end: str, log
+                     ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """The old yf.download path for whatever the parallel pass missed."""
+    frames: dict[str, pd.DataFrame] = {}
+    errors: dict[str, str] = {}
+    by_start: dict[str, list[str]] = {}
+    for t, s in jobs.items():
+        by_start.setdefault(s, []).append(t)
+    for start, group in by_start.items():
+        for i in range(0, len(group), _BATCH_SIZE):
+            chunk = group[i: i + _BATCH_SIZE]
+            try:
+                raw = _download_batch(chunk, start, end, log)
+            except Exception as e:
+                for t in chunk:
+                    errors[t] = f"download failed: {e}"
+                continue
+            multi = isinstance(raw.columns, pd.MultiIndex)
+            for t in chunk:
+                try:
+                    if multi:
+                        if t not in raw.columns.get_level_values(0):
+                            errors[t] = "no bulk data"
+                            continue
+                        sub = raw[t]
+                    else:
+                        sub = raw
+                    df = _normalize_history(sub)
+                    if df is None:
+                        errors[t] = "no price data"
+                    else:
+                        frames[t] = df
+                except Exception as e:
+                    errors[t] = f"{type(e).__name__}: {e}"
+    return frames, errors
+
+
+def _download(jobs: dict[str, str], end: str, stop_event, log,
+              counters: dict) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    """Parallel first, serial fallback for the misses. The fallback means the
+    parallel pass can only make a run faster, never lose a ticker the old
+    serial download would have got."""
+    t0 = time.monotonic()
+    frames, errors = _download_parallel(jobs, end, stop_event)
+    retry = {t: jobs[t] for t, e in errors.items() if e != "stopped"}
+    if retry and not (stop_event is not None and stop_event.is_set()):
+        f2, e2 = _download_serial(retry, end, log)
+        frames.update(f2)
+        for t in f2:
+            errors.pop(t, None)
+        for t, e in e2.items():
+            errors[t] = e
+        counters["download_fallback"] = counters.get("download_fallback", 0) + len(retry)
+    counters["download_secs"] = counters.get("download_secs", 0.0) + (time.monotonic() - t0)
+    return frames, errors
+
+
+def _session_already_stored(latest: "tuple | None", max_price_date: "str | None",
+                            session: "str | None") -> bool:
+    """True if this ticker's row for `session` (the last completed session) was
+    computed after that session's close and its bar is in price_history -- a
+    re-run would download and rewrite identical data. computed_at is compared
+    as text against '<session> 16:30', which holds whether the stored wall
+    time is ET or CST (CST only makes the test stricter)."""
+    if not latest or not session or not max_price_date:
+        return False
+    as_of, computed_at = latest
+    return (as_of == session and max_price_date >= session
+            and bool(computed_at) and str(computed_at) >= f"{session} 16:30")
+
+
 def fetch_and_store_etfs(tickers: list[str], log=print,
                          stop_event: "threading.Event | None" = None,
                          progress=None,
-                         profile_max_age_days: int = _PROFILE_MAX_AGE_DAYS) -> dict:
+                         profile_max_age_days: int = _PROFILE_MAX_AGE_DAYS,
+                         profile_max_per_run: int = _PROFILE_MAX_PER_RUN) -> dict:
     """Fetch, compute and store the screener dataset for `tickers`.
 
     `progress`, if given, is called as ``progress(done, total, info)`` after
@@ -310,19 +499,32 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
     leaves a readable trail after a browser reconnect, a Streamlit restart or a
     crash -- the in-memory log list does not survive any of those.
 
+    Price data per ticker takes one of three routes (counted in the result):
+      * already current -- the last completed session's bar was computed after
+        its close; nothing is downloaded or written.
+      * incremental ("history_tail_only") -- stored history verified by
+        technical_fetcher.check_window; only the last _CHECK_WINDOW_DAYS are
+        downloaded, dividends since the last run re-anchor the stored adj_close,
+        and the window rows are rewritten.
+      * full ("history_full") -- new ticker, one-time adj baseline, a split or
+        revision, or anything unverifiable: the full ~4-year window is
+        downloaded and rewritten, and older stored rows are re-anchored to it.
+
     Returns a summary dict {ok, failed, errors, profile_failed,
-    profile_errors}. `ok`/`failed` count the technicals (the screenable data);
-    `profile_failed` counts tickers whose technicals stored fine but whose fund
-    profile (Category/Expense/Yield/AUM) could not be fetched, so a rate-limited
-    run no longer reports a clean success. Safe to run in a background thread;
-    closes its thread-local curl handle on exit (see yf_session)."""
-    tickers = [t.strip().upper() for t in tickers if t and t.strip()]
+    profile_errors, ...}. `ok`/`failed` count the technicals (the screenable
+    data); `profile_failed` counts tickers whose technicals stored fine but
+    whose fund profile could not be fetched. Safe to run in a background
+    thread; closes its thread-local curl handle on exit (see yf_session)."""
+    tickers = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
     results = {"ok": 0, "failed": 0, "errors": {},
                "profile_failed": 0, "profile_errors": {},
                # Work skipped because it was already done -- reported so a fast
                # run is visibly fast-because-cached, not fast-because-broken.
-               "profile_skipped": 0, "history_tail_only": 0,
-               "history_full": 0, "history_rows": 0}
+               "profile_skipped": 0, "profile_deferred": 0,
+               "history_tail_only": 0, "history_full": 0, "history_rows": 0,
+               "already_current": 0, "dividend_reanchored": 0,
+               "full_reasons": {}, "download_secs": 0.0,
+               "download_fallback": 0}
 
     def _emit(msg: str) -> None:
         """Send one line to the caller's log AND to scan_debug.log."""
@@ -353,7 +555,9 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                 f"{results['failed']} failed · "
                 f"{results['profile_failed']} no-profile · "
                 f"{results['profile_skipped']} prof-cached · "
-                f"{results['history_tail_only']} tail-only · "
+                f"{results['history_tail_only']} incremental · "
+                f"{results['history_full']} full · "
+                f"{results['already_current']} current · "
                 f"{_fmt_secs(elapsed)} elapsed · ~{_fmt_secs(eta)} left")
         if progress is not None:
             try:
@@ -362,6 +566,7 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                     "profile_failed": results["profile_failed"],
                     "profile_skipped": results["profile_skipped"],
                     "history_tail_only": results["history_tail_only"],
+                    "already_current": results["already_current"],
                     "ticker": ticker, "elapsed": elapsed, "eta": eta,
                 })
             except Exception:
@@ -372,24 +577,53 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
     is_final_session = nyse_close_passed_today()
     expected_date = today_str if is_final_session else (
         get_last_trading_day_before_today() or today_str)
+    try:
+        last_session = None if is_market_open_now() else last_completed_trading_day()
+    except Exception:
+        last_session = None
     start = (today_et - timedelta(days=_HISTORY_DAYS)).isoformat()
+    check_start = (today_et - timedelta(days=_CHECK_WINDOW_DAYS)).isoformat()
     end = (today_et + timedelta(days=1)).isoformat()
+    deep_cutoff = (today_et - timedelta(days=_DEEP_HISTORY_MIN_DAYS)).isoformat()
 
     try:
-        _emit(f"  [etf] RUN START {total} tickers · history {start} → {end} · "
+        # ── Which fund profiles to refresh this run (oldest first, capped) ──
+        if profile_max_age_days > 0:
+            try:
+                _pdates: dict[str, str] = {}
+                for j in range(0, len(tickers), 500):
+                    _pdates.update(storage.get_etf_profile_max_dates(tickers[j: j + 500]))
+            except Exception as e:
+                _emit(f"  [etf] profile age read failed ({e}) — treating all as due.")
+                _pdates = {}
+            _stale = [t for t in tickers
+                      if not _profile_is_fresh(_pdates.get(t), today_et, profile_max_age_days)]
+            _stale.sort(key=lambda t: _pdates.get(t) or "")    # missing first
+            _due = (_stale[:profile_max_per_run] if profile_max_per_run > 0 else _stale)
+            results["profile_deferred"] = len(_stale) - len(_due)
+        else:
+            _due = list(tickers)                # 0 = refetch every profile
+        due_profiles = set(_due)
+
+        _emit(f"  [etf] RUN START {total} tickers · history {start} → {end} "
+              f"(incremental window from {check_start}) · "
               f"session {'final' if is_final_session else 'intraday'} · "
-              f"expect bars to {expected_date}")
+              f"expect bars to {expected_date} · "
+              f"{len(due_profiles)} profile(s) due"
+              + (f", {results['profile_deferred']} deferred to later runs"
+                 if results["profile_deferred"] else ""))
 
         # Benchmark (SPY) once per run — reused for every ETF's RS/beta/corr.
         spy_close = None
         try:
             _emit(f"  [etf] downloading {BENCHMARK} benchmark…")
-            spy_raw = _download_batch([BENCHMARK], start, end, log)
+            _f, _e = _download({BENCHMARK: start}, end, stop_event, log, results)
+            spy_raw = _f.get(BENCHMARK)
             if spy_raw is not None and not spy_raw.empty:
-                if isinstance(spy_raw.columns, pd.MultiIndex):
-                    spy_raw = spy_raw[BENCHMARK]
                 spy_close = _adj_close(spy_raw.dropna(subset=["Close"]))
                 _emit(f"  [etf] {BENCHMARK} ok ({len(spy_close)} bars).")
+            elif _e:
+                _emit(f"  [etf] SPY benchmark download failed: {_e.get(BENCHMARK)}")
         except Exception as e:
             # Not fatal: every RS/beta/corr column comes back NULL, which the
             # trend score counts as 0 for the rel_strength sub-score.
@@ -406,99 +640,170 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                 break
             batch = tickers[i: i + _BATCH_SIZE]
             batch_no = i // _BATCH_SIZE + 1
-            _emit(f"  [etf] batch {batch_no}/{n_batches}: downloading "
-                  f"{len(batch)} tickers ({batch[0]}…{batch[-1]})")
             _b0 = time.monotonic()
-            try:
-                raw = _download_batch(batch, start, end, log)
-            except Exception as e:
-                _emit(f"  [etf] batch {batch_no} download error: {e}")
-                _logger.info(f"  [etf] batch {batch_no} traceback: "
-                             f"{traceback.format_exc()}")
-                for t in batch:
-                    results["failed"] += 1
-                    results["errors"][t] = f"download failed: {e}"
-                    _tick(t)
-                continue
-            _emit(f"  [etf] batch {batch_no} downloaded in "
-                  f"{_fmt_secs(time.monotonic() - _b0)} — computing + storing…")
 
-            # Two batched reads per batch (not per ticker) that decide how much
-            # work each ticker actually needs.
+            # ── 1. What does each ticker need? (batched reads, never fatal) ──
             try:
                 _max_dates = storage.get_price_history_max_dates(batch)
-                _stored_closes = storage.get_price_history_close_at(
-                    [(t, d) for t, d in _max_dates.items() if d])
+                _depth = storage.get_ticker_history_depth(batch)
+                _synced = storage.get_ticker_history_synced_at(batch)
+                _latest = storage.get_latest_tech_dates(batch)
             except Exception as e:
-                # Lose the optimisation, not the batch: empty anchors mean
-                # _price_history_needs_full_reupload returns True for everyone,
-                # i.e. exactly the old full-upload behaviour.
-                _emit(f"  [etf] batch {batch_no}: history anchor read failed "
-                      f"({e}) — falling back to full uploads.")
-                _max_dates, _stored_closes = {}, {}
-            try:
-                _prof_dates = (storage.get_etf_profile_max_dates(batch)
-                               if profile_max_age_days > 0 else {})
-            except Exception as e:
-                _emit(f"  [etf] batch {batch_no}: profile age read failed "
-                      f"({e}) — refetching all profiles in this batch.")
-                _prof_dates = {}
+                # Lose the optimisation, not the batch: with no anchors every
+                # ticker takes the full download, i.e. the old behaviour.
+                _emit(f"  [etf] batch {batch_no}: history read failed ({e}) — "
+                      f"full download for the whole batch.")
+                _max_dates, _depth, _synced, _latest = {}, {}, {}, {}
 
-            is_multi = isinstance(raw.columns, pd.MultiIndex)
+            current: set[str] = set()
+            incr: list[str] = []
+            full_reason: dict[str, str] = {}
+            for t in batch:
+                if _session_already_stored(_latest.get(t), _max_dates.get(t), last_session):
+                    current.add(t)
+                elif t not in _max_dates:
+                    full_reason[t] = "new"
+                elif t not in _depth or (_synced.get(t) or "") < ADJ_BASELINE_SINCE:
+                    # Never fully written by this path since dividend re-anchoring
+                    # existed: the stored adj_close may be a patchwork, so
+                    # rewrite it once. ETF downloads are cheap enough that this
+                    # is not capped -- the first run after the change does all.
+                    full_reason[t] = "baseline"
+                else:
+                    incr.append(t)
+
+            _emit(f"  [etf] batch {batch_no}/{n_batches} ({batch[0]}…{batch[-1]}): "
+                  f"{len(incr)} incremental, {len(full_reason)} full, "
+                  f"{len(current)} already current")
+
+            # ── 2. Download (parallel; serial fallback) ─────────────────────
+            jobs = {t: check_start for t in incr}
+            jobs.update({t: start for t in full_reason})
+            frames, dl_err = _download(jobs, end, stop_event, log, results)
+
+            # ── 3. Verify the incremental windows; re-anchor dividends ──────
+            win_frames = {t: frames[t] for t in incr if t in frames}
+            try:
+                _stored_win = storage.get_price_history_since(list(win_frames), check_start)
+            except Exception as e:
+                _emit(f"  [etf] batch {batch_no}: window read failed ({e}).")
+                _stored_win = {}
+            ok_win: dict[str, pd.DataFrame] = {}
+            anchor_items: list[tuple[str, str, float, float]] = []
+            late_full: dict[str, str] = {}
+            for t, small in win_frames.items():
+                chk = check_window(small, _max_dates.get(t), _stored_win.get(t))
+                if chk["ok"]:
+                    ok_win[t] = small
+                    if chk["adj_factor"] != 1.0:
+                        anchor_items.append((t, chk["anchor"], 1.0, chk["adj_factor"]))
+                else:
+                    late_full[t] = chk["reason"]
+            if anchor_items:
+                try:
+                    storage.reanchor_price_history_before(anchor_items)
+                    results["dividend_reanchored"] += len(anchor_items)
+                    _emit(f"  [etf] batch {batch_no}: dividend re-anchor for "
+                          f"{len(anchor_items)} ticker(s): "
+                          + ", ".join(f"{t} ×{af:.4f}" for t, _, _, af in anchor_items[:6])
+                          + (" …" if len(anchor_items) > 6 else ""))
+                except Exception as e:
+                    _emit(f"  [etf] batch {batch_no}: dividend re-anchor FAILED ({e}) "
+                          f"— full download for those.")
+                    for t, _, _, _ in anchor_items:
+                        ok_win.pop(t, None)
+                        late_full[t] = "re-anchor failed"
+
+            # ── 4. Assemble stored history + fresh window ───────────────────
+            assembled: dict[str, pd.DataFrame] = {}
+            if ok_win:
+                try:
+                    _older = storage.get_price_history_before(list(ok_win), check_start)
+                except Exception as e:
+                    _emit(f"  [etf] batch {batch_no}: history read failed ({e}).")
+                    _older = None
+                for t, small in ok_win.items():
+                    if _older is None:
+                        late_full[t] = "history read failed"
+                        continue
+                    a = _assemble_price_df(_older.get(t, []), small)
+                    # Same safety net as the stock fast path: a deep-history
+                    # ticker that assembles shallow means the read came back
+                    # short -- recompute from a full download, never store a
+                    # row with NULL long-window MAs.
+                    _anc = _depth.get(t)
+                    if len(a) < _MIN_ASSEMBLED_ROWS and _anc and _anc < deep_cutoff:
+                        late_full[t] = "shallow assembly"
+                        continue
+                    assembled[t] = a
+
+            if late_full and not (stop_event is not None and stop_event.is_set()):
+                f2, e2 = _download({t: start for t in late_full}, end, stop_event, log, results)
+                for t in late_full:
+                    frames.pop(t, None)
+                frames.update(f2)
+                dl_err.update(e2)
+                full_reason.update(late_full)
+
+            # ── 5. Full rewrites: re-anchor rows older than the window first ─
+            full_frames = {t: frames[t] for t in full_reason if t in frames}
+            reanchor_before_full_rewrite(full_frames, _emit)
+            for r in full_reason.values():
+                results["full_reasons"][r] = results["full_reasons"].get(r, 0) + 1
+
+            _emit(f"  [etf] batch {batch_no} data ready in "
+                  f"{_fmt_secs(time.monotonic() - _b0)} — computing + storing…")
+
+            # ── 6. Per ticker: compute, store, profile ──────────────────────
+            _depth_updates: dict[str, str] = {}
             for ticker in batch:
                 if stop_event is not None and stop_event.is_set():
                     break
                 try:
-                    if is_multi:
-                        if ticker not in raw.columns.get_level_values(0):
-                            raise ValueError("no bulk data")
-                        df = raw[ticker].copy()
+                    if ticker in current:
+                        results["already_current"] += 1
                     else:
-                        df = raw.copy()
-                    if df.empty or df["Close"].isna().all():
-                        raise ValueError("no price data")
-
-                    fields = _compute_all_indicators(ticker, df)
-                    if "error" in fields:
-                        raise ValueError(fields["error"])
-
-                    # SPY relative strength / beta / correlation.
-                    fields.update(compute_benchmark_rs(_adj_close(df), spy_close))
-                    # Composite trend score (needs the fields above).
-                    fields["trend_score"] = compute_trend_score(fields)
-
-                    as_of = fields.pop("_as_of_date", today_str)
-                    row_is_final = is_final_session and (as_of >= expected_date)
-                    storage.save_tech_indicators(
-                        ticker, as_of, fields, row_is_final, asset_type="etf")
-
-                    # Raw OHLCV → price_history (powers custom-period returns in
-                    # the ETF screen, same as the stock screener). Only the NEW
-                    # tail is written when the stored series is confirmed
-                    # unrevised: this used to re-upload all ~1,006 rows every
-                    # run, which benchmarks at ~1.1s of DuckDB upsert per ticker
-                    # (~32% of the whole run) to rewrite identical values.
-                    # _price_history_needs_full_reupload (shared with
-                    # technical_fetcher) compares the freshly downloaded raw
-                    # Close at the last stored date against what is stored; a
-                    # mismatch means the series was restated (a split restates
-                    # ALL of it, not just recent rows) and every inconclusive
-                    # case also returns True, so the fallback is the old
-                    # slow-but-correct full upload.
-                    try:
-                        _rows = _extract_price_rows(df)
-                        _last = _max_dates.get(ticker)
-                        if _price_history_needs_full_reupload(
-                                _last, _stored_closes.get((ticker, _last)), df):
-                            results["history_full"] += 1
+                        if ticker in assembled:
+                            df, route = assembled[ticker], "incr"
+                        elif ticker in full_frames:
+                            df, route = full_frames[ticker], "full"
                         else:
-                            _rows = [r for r in _rows if r[0] > _last]
-                            results["history_tail_only"] += 1
-                        if _rows:
-                            results["history_rows"] += len(_rows)
-                            storage.save_price_history(ticker, _rows)
-                    except Exception as e:
-                        _emit(f"  [etf] {ticker}: price_history save failed: {e}")
+                            raise ValueError(dl_err.get(ticker) or "no price data")
+
+                        fields = _compute_all_indicators(ticker, df)
+                        if "error" in fields:
+                            raise ValueError(fields["error"])
+
+                        # SPY relative strength / beta / correlation.
+                        fields.update(compute_benchmark_rs(_adj_close(df), spy_close))
+                        # Composite trend score (needs the fields above).
+                        fields["trend_score"] = compute_trend_score(fields)
+
+                        as_of = fields.pop("_as_of_date", today_str)
+                        row_is_final = is_final_session and (as_of >= expected_date)
+                        storage.save_tech_indicators(
+                            ticker, as_of, fields, row_is_final, asset_type="etf")
+
+                        # Raw OHLCV → price_history (powers custom-period
+                        # returns in the ETF screen). Incremental: the whole
+                        # fresh window (a dividend inside it restated its
+                        # earlier rows too). Full: everything downloaded. One
+                        # bulk insert either way.
+                        try:
+                            _rows = _extract_price_rows(
+                                ok_win[ticker] if route == "incr" else df)
+                            if _rows:
+                                storage.save_price_history(ticker, _rows)
+                                results["history_rows"] += len(_rows)
+                            if route == "incr":
+                                results["history_tail_only"] += 1
+                            else:
+                                results["history_full"] += 1
+                                _valid = df.dropna(subset=["Close"]).index
+                                if len(_valid):
+                                    _depth_updates[ticker] = _valid.min().date().isoformat()
+                        except Exception as e:
+                            _emit(f"  [etf] {ticker}: price_history save failed: {e}")
 
                     # Fund profile (per-ticker, retried on rate-limit). A
                     # failure here is NOT fatal -- the technicals and the trend
@@ -507,14 +812,13 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                     try:
                         if stop_event is not None and stop_event.is_set():
                             raise _Stopped()        # not a failure
-                        if _profile_is_fresh(_prof_dates.get(ticker),
-                                             today_et, profile_max_age_days):
+                        if ticker not in due_profiles:
                             results["profile_skipped"] += 1
                             raise _SkipProfile()
                         prof = _extract_profile(ticker, stop_event)
                         storage.save_etf_profile(ticker, today_str, prof)
                     except _SkipProfile:
-                        pass            # fresh enough; counted above
+                        pass            # fresh enough / deferred; counted above
                     except _Stopped:
                         _emit(f"  [etf] {ticker}: profile skipped (stopped).")
                     except Exception as e:
@@ -536,16 +840,30 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                                      f"{traceback.format_exc()}")
                 finally:
                     _tick(ticker)
+            try:
+                # Marks these histories as fully written AFTER re-anchoring
+                # existed, which is what moves them to the incremental path.
+                storage.save_ticker_history_depth(_depth_updates)
+            except Exception as e:
+                _emit(f"  [etf] batch {batch_no}: depth save failed ({e}) — "
+                      f"those tickers take the full path again next run.")
 
         _emit(f"  [etf] RUN DONE {results['ok']} ok, {results['failed']} failed"
               + (f", {results['profile_failed']} without a fund profile"
                  if results["profile_failed"] else "")
               + f" · {_fmt_secs(time.monotonic() - t0)} total")
-        _emit(f"  [etf] saved work: {results['profile_skipped']} profiles already "
-              f"fresh (<{profile_max_age_days}d), "
-              f"{results['history_tail_only']} price histories tail-only vs "
-              f"{results['history_full']} full, "
-              f"{results['history_rows']:,} price rows written")
+        _emit(f"  [etf] saved work: {results['already_current']} already current, "
+              f"{results['history_tail_only']} incremental vs "
+              f"{results['history_full']} full "
+              f"({', '.join(f'{k} {v}' for k, v in sorted(results['full_reasons'].items())) or 'none'}), "
+              f"{results['dividend_reanchored']} dividend re-anchors, "
+              f"{results['history_rows']:,} price rows written, "
+              f"downloads {_fmt_secs(results['download_secs'])}"
+              + (f" ({results['download_fallback']} via serial fallback)"
+                 if results["download_fallback"] else "")
+              + f"; profiles: {results['profile_skipped']} kept "
+              f"(<{profile_max_age_days}d or deferred), "
+              f"{results['profile_deferred']} deferred to later runs")
         return results
     except Exception:
         # The caller logs the exception too, but only after the thread unwinds;

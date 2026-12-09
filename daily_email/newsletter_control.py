@@ -377,6 +377,10 @@ def start_manual_run(force: bool = False, email: bool = True) -> tuple[bool, str
         cmd.append("--email")
     if force:
         cmd.append("--force")
+    # A click means "now": the scheduled slots wait for the after-scan ETF
+    # refresh (daily_close.etf_wait_reason), a manual send goes with the ETF
+    # data it has, labelled with its date.
+    cmd.append("--no-etf-wait")
 
     try:
         REPORTS_DIR.mkdir(exist_ok=True)
@@ -441,6 +445,15 @@ def refresh_scan_cache(con, n_universe: int = 0) -> dict:
     return daily_close.refresh_scan_cache(con, n_universe=n_universe)
 
 
+def refresh_etf_cache(con) -> dict:
+    """Export the ETF screen for the Daily Scan email's ETF lists (app.py calls
+    this after every ETF fetch and before a manual send)."""
+    if str(HERE) not in sys.path:
+        sys.path.append(str(HERE))
+    import daily_close
+    return daily_close.refresh_etf_cache(con)
+
+
 def scan_state() -> dict:
     """What the sidebar needs to say about the Daily Scan email."""
     try:
@@ -451,7 +464,15 @@ def scan_state() -> dict:
         import daily_close
     blob = daily_close.read_scan_cache()
     target = mc.last_completed_trading_day()
+    etf = daily_close.read_etf_cache()
+    try:
+        etf_wait = daily_close.etf_wait_reason(etf, target) if target else None
+    except Exception:
+        etf_wait = None
     return {
+        "etf_close": etf.get("close_date"),
+        "etf_n": int(etf.get("n_etfs") or 0),
+        "etf_wait": etf_wait,
         "session": blob.get("session"),
         "n_scanned": int(blob.get("n_scanned_session") or 0),
         "n_universe": int(blob.get("n_universe") or 0),

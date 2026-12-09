@@ -94,11 +94,10 @@ def _extract_price_rows(df: pd.DataFrame, since: str | None = None) -> list[tupl
     always includes it in practice).
 
     `since`: if given, only rows with date >= since are returned. Only pass
-    this when a revision check (see _price_history_needs_full_reupload) has
-    confirmed the ticker's older history hasn't been retroactively restated
-    (e.g. by a stock split) since it was last stored -- a split rewrites the
-    ENTIRE historical series, not just recent days, so trimming to a recent
-    tail is only safe once that's been verified, not by default."""
+    this when check_window() has confirmed the stored history is still on the
+    fresh download's basis -- a split restates the ENTIRE Close series and a
+    dividend the entire Adj Close series, so a tail alone is only safe once
+    that has been verified (and any dividend re-anchored)."""
     cols = ["Open", "High", "Low", "Close", "Volume"]
     has_adj = "Adj Close" in df.columns
     if has_adj:
@@ -120,29 +119,216 @@ def _extract_price_rows(df: pd.DataFrame, since: str | None = None) -> list[tupl
     return rows
 
 
-def _price_history_needs_full_reupload(last_stored_date: str | None,
-                                        stored_close: float | None,
-                                        df: pd.DataFrame) -> bool:
-    """True if `df`'s freshly downloaded raw Close at `last_stored_date`
-    doesn't exactly match what's already stored there -- signals the
-    ticker's historical OHLC may have been retroactively revised (a stock
-    split restates the ENTIRE series, not just recent rows) since we last
-    saved it, so a full re-upload is required rather than just the recent
-    tail. Any inconclusive case (no prior date, no stored value, date not
-    present in the fresh download) also returns True -- default to the
-    slow-but-correct full upload whenever the fast path can't be verified.
-    Compares against raw "Close" (not adjusted), matching what
-    _extract_price_rows actually stores."""
-    if not last_stored_date or stored_close is None:
-        return True
+# ── Split / dividend consistency of stored price_history ──────────────────────
+#
+# yf.download(auto_adjust=False) returns two closes, and Yahoo restates them
+# differently:
+#   * a SPLIT restates Close (and Open/High/Low/Volume) for every earlier day;
+#   * a DIVIDEND (or ETF distribution) leaves Close alone but restates
+#     Adj Close for every earlier day by one factor, (1 - D / prior close).
+# _compute_all_indicators works on Adj Close. The incremental fast path reads
+# old rows from price_history and appends a fresh window, so the two halves
+# must be on the same adjustment basis. The original revision check compared
+# Close only: it caught splits but never saw a dividend, and with tail-only
+# writes every dividend left the stored series one factor too high -- measured
+# Dec 2026: T, VZ, PFE, O stored ~1.1-1.6% above Yahoo's current adj_close for
+# every row older than the last ~2 months, JEPI/AGG/HYG with two different
+# steps. The assembled frame then carried a fake price step at the window
+# boundary (and sat on a price-return rather than total-return basis), which
+# leaks into SMA150/200, 52w highs, 6-12m returns and T1's averages.
+#
+# The fix: compare the fresh download with the stored rows it overlaps.
+#   close differs at the last stored date  -> split/revision: full download;
+#   adj_close differs at the anchor date   -> dividend: multiply every stored
+#                                             row older than the anchor by
+#                                             fresh/stored, then rewrite the
+#                                             window rows from the fresh data.
+# That is exact provided the stored rows older than the anchor are consistent
+# with EACH OTHER, which a tail-only history written before this fix is not.
+# Hence ADJ_BASELINE_SINCE: a ticker whose last full rewrite predates it gets
+# one more (capped per batch, see _BASELINE_PER_BATCH), after which
+# re-anchoring keeps it consistent indefinitely.
+ADJ_BASELINE_SINCE = "2026-12-09"
+# One-time rewrites per 100-ticker download batch. Each costs a 10-year
+# download instead of the 60-day window: measured ~0.85 s a ticker (7 in 5.9 s
+# against 92 check-window tickers in 33 s), so 30 add ~25 s a batch, ~10 min
+# a scan, and the ~2,500-name universe is through in about 3 scans.
+_BASELINE_PER_BATCH = 30
+# Stored prices are rounded to 4 dp and Yahoo's own Adj Close wobbles by ~1e-7
+# between two downloads of the same day, so "unchanged" needs a tolerance.
+# The smallest real dividend factor that matters (a quarterly growth-ETF
+# payout) is ~1e-3, well clear of it.
+_ADJ_ABS_TOL = 0.00015
+_ADJ_REL_TOL = 1e-4
+# A factor outside this range is not a dividend or a plausible split; treat
+# the anchor as unusable and take the slow, correct full download.
+_FACTOR_SANE = (0.01, 100.0)
+
+
+def _finite(v) -> float | None:
     try:
-        ts = pd.Timestamp(last_stored_date)
-        if ts not in df.index:
-            return True
-        fresh_close = _safe(df.loc[ts, "Close"], 4)
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
+
+def _adj_factor(fresh, stored) -> float | None:
+    """fresh/stored for an adjusted price: 1.0 within rounding noise, None
+    when it cannot be computed or is implausible."""
+    fresh, stored = _finite(fresh), _finite(stored)
+    if fresh is None or stored is None or stored <= 0 or fresh <= 0:
+        return None
+    if abs(fresh - stored) <= max(_ADJ_ABS_TOL, _ADJ_REL_TOL * abs(fresh)):
+        return 1.0
+    f = fresh / stored
+    return f if _FACTOR_SANE[0] < f < _FACTOR_SANE[1] else None
+
+
+def _close_factor(fresh, stored) -> float | None:
+    """fresh/stored for a raw (split-adjusted) close: 1.0 when the 4 dp values
+    are identical -- raw Close is bit-stable between downloads -- else the
+    ratio (a split), None when unusable."""
+    fresh, stored = _finite(fresh), _finite(stored)
+    if fresh is None or stored is None or stored <= 0 or fresh <= 0:
+        return None
+    if round(fresh, 4) == round(stored, 4):
+        return 1.0
+    f = fresh / stored
+    return f if _FACTOR_SANE[0] < f < _FACTOR_SANE[1] else None
+
+
+def check_window(df: pd.DataFrame, last_stored: str | None,
+                 stored: dict[str, tuple] | None) -> dict:
+    """Decide whether a freshly downloaded recent window can be appended to
+    the stored history (the incremental path), and how to re-anchor it.
+
+    `stored` is {date_str: (close, adj_close)} for this ticker's stored rows
+    from the window start on (storage.get_price_history_since).
+
+    Returns {"ok", "reason", "anchor", "adj_factor"}:
+      ok=False -> take the full download (split, revision, or anything that
+                  cannot be verified -- the slow path is always correct);
+      ok=True  -> multiply stored adj_close for dates < anchor by adj_factor
+                  (1.0 = nothing to do), then rewrite the window rows.
+    """
+    def _r(ok, reason, anchor=None, af=1.0):
+        return {"ok": ok, "reason": reason, "anchor": anchor, "adj_factor": af}
+
+    if not last_stored or not stored:
+        return _r(False, "no stored rows in the window")
+    try:
+        sub = df.dropna(subset=["Close"])
     except Exception:
-        return True
-    return fresh_close is None or fresh_close != stored_close
+        return _r(False, "malformed download")
+    if sub.empty:
+        return _r(False, "empty download")
+    dates = [ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
+             for ts in sub.index]
+    pos = {d: i for i, d in enumerate(dates)}
+    has_adj = "Adj Close" in sub.columns
+
+    # 1. Split / restatement: the raw close at the last stored date must be
+    #    identical. Every inconclusive case is also a "no".
+    if last_stored not in pos:
+        return _r(False, "last stored date missing from the download")
+    s_close = (stored.get(last_stored) or (None, None))[0]
+    if _close_factor(sub["Close"].iloc[pos[last_stored]], s_close) != 1.0:
+        return _r(False, "close restated since last fetch (split or revision)")
+
+    # 2. Dividend: the adjustment factor at the EARLIEST overlapping date. Using
+    #    the earliest (not the last) date also catches a dividend Yahoo posted a
+    #    few days late, after we had already stored the days around its ex-date.
+    anchor = next((d for d in dates if d <= last_stored and d in stored), None)
+    if anchor is None:                     # unreachable: last_stored overlaps
+        return _r(False, "no overlapping stored date")
+    i = pos[anchor]
+    a_close, a_adj = stored[anchor]
+    if _close_factor(sub["Close"].iloc[i], a_close) != 1.0:
+        return _r(False, "close restated at the anchor date")
+    if not has_adj:
+        return _r(False, "download has no Adj Close")
+    af = _adj_factor(sub["Adj Close"].iloc[i], a_adj)
+    if af is None:
+        return _r(False, "no usable stored adj_close at the anchor")
+    return _r(True, "unchanged" if af == 1.0 else "dividend re-anchor", anchor, af)
+
+
+def full_rewrite_anchor_items(frames: dict[str, pd.DataFrame],
+                              stored: dict[str, dict[str, tuple]]
+                              ) -> tuple[list[tuple[str, str, float, float]], list[str]]:
+    """For tickers about to be fully rewritten from `frames` (a full-window
+    download), work out how to bring stored rows OLDER than the window into
+    line -- those are the only rows a full rewrite does not replace.
+
+    `stored`: {ticker: {date_str: (close, adj_close)}} covering at least the
+    first few dates of each frame. Returns (items for
+    storage.reanchor_price_history_before, tickers that could not be anchored).
+    An unanchored ticker simply keeps its old pre-window rows as they were; a
+    new ticker has none."""
+    items: list[tuple[str, str, float, float]] = []
+    unanchored: list[str] = []
+    for t, df in frames.items():
+        try:
+            sub = df.dropna(subset=["Close"])
+        except Exception:
+            continue
+        st = stored.get(t) or {}
+        if sub.empty or not st:
+            continue
+        hit = None
+        for ts in sub.index[:5]:          # tolerate a gap at the window edge
+            d = ts.date().isoformat() if hasattr(ts, "date") else str(ts)[:10]
+            if d in st:
+                hit = (ts, d)
+                break
+        if hit is None:
+            unanchored.append(t)
+            continue
+        ts, d = hit
+        s_close, s_adj = st[d]
+        cf = _close_factor(sub.loc[ts, "Close"], s_close)
+        af = (_adj_factor(sub.loc[ts, "Adj Close"], s_adj)
+              if "Adj Close" in sub.columns else None)
+        if af is None and cf is not None and s_adj is None:
+            af = 1.0                      # nothing stored to rescale
+        if cf is None or af is None:
+            unanchored.append(t)
+            continue
+        if cf != 1.0 or af != 1.0:
+            items.append((t, d, cf, af))
+    return items, unanchored
+
+
+def reanchor_before_full_rewrite(frames: dict[str, pd.DataFrame], log=print) -> int:
+    """Read anchors, then rescale the pre-window rows of every ticker in
+    `frames`. Call BEFORE writing the frames: the write replaces the anchor
+    rows. Never raises -- an unanchored pre-window tail is a cosmetic problem
+    for unbounded indicators only (OBV / A-D), not worth losing a batch over."""
+    if not frames:
+        return 0
+    try:
+        firsts = []
+        for df in frames.values():
+            sub = df.dropna(subset=["Close"])
+            if not sub.empty:
+                firsts.append(sub.index[0])
+        if not firsts:
+            return 0
+        since = min(firsts).date().isoformat()
+        until = (max(firsts) + pd.Timedelta(days=14)).date().isoformat()
+        stored = storage.get_price_history_since(list(frames), since, until)
+        items, unanchored = full_rewrite_anchor_items(frames, stored)
+        n = storage.reanchor_price_history_before(items)
+        if n:
+            log(f"  [tech] re-anchored pre-window history for {n} ticker(s): "
+                + ", ".join(f"{t} adj×{af:.4f}" + (f" px×{cf:.4f}" if cf != 1.0 else "")
+                            for t, _, cf, af in items[:8])
+                + (" …" if len(items) > 8 else ""))
+        return n
+    except Exception as e:
+        log(f"  [tech] pre-window re-anchor skipped: {type(e).__name__}: {e}")
+        return 0
 
 
 def _assemble_price_df(older_rows: list[tuple], fresh_df: pd.DataFrame) -> pd.DataFrame:
@@ -1100,13 +1286,21 @@ def fetch_and_store_bulk(tickers: list[str],
     (ticker_history_depth) only need a small recent window downloaded
     (_CHECK_WINDOW_DAYS) -- the older portion of their indicator-compute
     DataFrame is read back from price_history instead of re-downloaded.
-    Everything else (new tickers, not-yet-depth-confirmed tickers, and
-    tickers where the small window's revision check fails or is
-    inconclusive) gets the full 10y download, same as every ticker used to
-    get on every single scan. See _price_history_needs_full_reupload for
-    the revision-check mechanics and the ticker_history_depth DDL comment
-    in storage.py for why depth-confirmation uses a completion flag rather
-    than an absolute calendar-age threshold.
+    Everything else (new tickers, not-yet-depth-confirmed tickers, histories
+    last fully written before ADJ_BASELINE_SINCE, and tickers where
+    check_window() finds a split/revision or cannot decide) gets the full 10y
+    download, same as every ticker used to get on every single scan.
+
+    Splits and dividends: check_window() compares the fresh window with the
+    stored rows. A split restates Close, so any Close mismatch sends the
+    ticker to a full rewrite (with the rows older than the download window
+    re-anchored first, reanchor_before_full_rewrite). A dividend restates only
+    Adj Close, by one common factor before its ex-date, so the stored rows
+    before the anchor are rescaled by that factor
+    (storage.reanchor_price_history_before) and the fast path continues. See
+    the ticker_history_depth DDL comment in storage.py for why
+    depth-confirmation uses a completion flag rather than an absolute
+    calendar-age threshold.
 
     Returns {ticker: legacy_tech_dict | {"error": ...}}.
     The legacy_tech_dict format is what indicators.py / evaluate_all() expects
@@ -1147,14 +1341,31 @@ def fetch_and_store_bulk(tickers: list[str],
         # already had a full-window download complete at some point.
         _max_dates = storage.get_price_history_max_dates(batch)
         _depth = storage.get_ticker_history_depth(batch)
+        try:
+            _synced = storage.get_ticker_history_synced_at(batch)
+        except Exception:
+            _synced = {}
 
         needs_full: list[str] = []
         check_candidates: list[str] = []
+        _n_baseline = 0
         for ticker in batch:
             if ticker in _max_dates and ticker in _depth:
-                check_candidates.append(ticker)
+                # One-time rewrite for histories last fully written before
+                # dividend re-anchoring existed (see ADJ_BASELINE_SINCE), capped
+                # so it spreads over several scans. The rest still take the
+                # fast path, which now re-anchors at least the newest dividend.
+                if ((_synced.get(ticker) or "") < ADJ_BASELINE_SINCE
+                        and _n_baseline < _BASELINE_PER_BATCH):
+                    needs_full.append(ticker)
+                    _n_baseline += 1
+                else:
+                    check_candidates.append(ticker)
             else:
                 needs_full.append(ticker)
+        if _n_baseline:
+            log(f"  [tech] baseline  batch={batch_no}  {_n_baseline} ticker(s) "
+                f"get a one-time full history rewrite (adj_close consistency)")
 
         fast_path_dfs: dict[str, pd.DataFrame] = {}
 
@@ -1186,9 +1397,13 @@ def fetch_and_store_bulk(tickers: list[str],
 
             if check_candidates:
                 is_check_multi = isinstance(check_raw.columns, pd.MultiIndex)
-                _stored_closes = storage.get_price_history_close_at(
-                    [(t, _max_dates[t]) for t in check_candidates]
-                )
+                try:
+                    _stored_win = storage.get_price_history_since(
+                        check_candidates, _check_start)
+                except Exception as e:
+                    log(f"  [tech] window read failed ({e}) -- full download for the batch")
+                    _stored_win = {}
+                _anchor_items: list[tuple[str, str, float, float]] = []
                 for ticker in check_candidates:
                     try:
                         if is_check_multi:
@@ -1203,16 +1418,36 @@ def fetch_and_store_bulk(tickers: list[str],
                             needs_full.append(ticker)
                             continue
 
-                        _last_stored = _max_dates[ticker]
-                        if _price_history_needs_full_reupload(
-                            _last_stored, _stored_closes.get((ticker, _last_stored)), small_df
-                        ):
+                        _chk = check_window(small_df, _max_dates[ticker],
+                                            _stored_win.get(ticker))
+                        if not _chk["ok"]:
                             needs_full.append(ticker)
                             continue
+                        if _chk["adj_factor"] != 1.0:
+                            _anchor_items.append(
+                                (ticker, _chk["anchor"], 1.0, _chk["adj_factor"]))
 
                         fast_path_dfs[ticker] = small_df
                     except Exception:
                         needs_full.append(ticker)
+
+                # Dividends since the last fetch: rescale the stored rows older
+                # than each anchor BEFORE they are read back for assembly, so
+                # old and fresh halves share one adjustment basis. If the
+                # update fails those tickers must not take the fast path.
+                if _anchor_items:
+                    try:
+                        storage.reanchor_price_history_before(_anchor_items)
+                        log(f"  [tech] dividend re-anchor  batch={batch_no}  "
+                            f"{len(_anchor_items)} ticker(s): "
+                            + ", ".join(f"{t} ×{af:.4f}" for t, _, _, af in _anchor_items[:8])
+                            + (" …" if len(_anchor_items) > 8 else ""))
+                    except Exception as e:
+                        log(f"  [tech] dividend re-anchor FAILED ({e}) -- "
+                            f"{len(_anchor_items)} ticker(s) to full download")
+                        for t, _, _, _ in _anchor_items:
+                            fast_path_dfs.pop(t, None)
+                            needs_full.append(t)
 
         # ── Fast path: assemble DB history + fresh tail, compute, write tail ──
         if fast_path_dfs:
@@ -1248,10 +1483,11 @@ def fetch_and_store_bulk(tickers: list[str],
                     row_is_final = is_final_session and (as_of >= expected_date)
                     storage.save_tech_indicators(ticker, as_of, fields, row_is_final)
 
-                    # Revision check already confirmed the ticker's older
-                    # history is unchanged -- only the fresh tail needs writing.
-                    _since = (pd.Timestamp(_max_dates[ticker]) - pd.Timedelta(days=10)).date().isoformat()
-                    storage.save_price_history(ticker, _extract_price_rows(small_df, since=_since))
+                    # check_window confirmed no split and re-anchored any
+                    # dividend; write the WHOLE fresh window, not just the new
+                    # days: a dividend inside the window restated the adj_close
+                    # of the window's earlier rows too. ~40 rows, one bulk insert.
+                    storage.save_price_history(ticker, _extract_price_rows(small_df))
 
                     fields["_as_of_date"] = as_of
                     results[ticker] = tech_dict_to_legacy(fields)
@@ -1286,6 +1522,24 @@ def fetch_and_store_bulk(tickers: list[str],
 
             is_multi = isinstance(raw.columns, pd.MultiIndex)
             _depth_updates: dict[str, str] = {}
+
+            _frames: dict[str, pd.DataFrame] = {}
+            for ticker in needs_full:
+                try:
+                    if is_multi:
+                        if ticker not in raw.columns.get_level_values(0):
+                            continue
+                        _df = raw[ticker]
+                    else:
+                        _df = raw
+                    if not _df.empty and not _df["Close"].isna().all():
+                        _frames[ticker] = _df
+                except Exception:
+                    pass
+            # Bring any stored rows OLDER than the 10y window into line with
+            # the rewrite (split / dividend since they were stored). Must run
+            # before the writes below replace the anchor rows.
+            reanchor_before_full_rewrite(_frames, log)
 
             for ticker in needs_full:
                 try:
@@ -1489,9 +1743,21 @@ def _refetch_single_batch(tickers: list[str], log=print) -> None:
             continue
 
         is_multi = isinstance(raw.columns, pd.MultiIndex)
-        _max_dates = storage.get_price_history_max_dates(batch)
-        _stored_closes = storage.get_price_history_close_at(list(_max_dates.items()))
         _depth_updates: dict[str, str] = {}
+        # This always downloads the full 10y window, and with the bulk insert a
+        # full rewrite costs ~10 ms -- so write everything (which also repairs
+        # any dividend drift in the window) instead of guessing at a tail, and
+        # re-anchor the rows older than the window first.
+        _frames: dict[str, pd.DataFrame] = {}
+        for ticker in batch:
+            try:
+                _df = (raw[ticker] if is_multi and ticker in raw.columns.get_level_values(0)
+                       else (None if is_multi else raw))
+                if _df is not None and not _df.empty and not _df["Close"].isna().all():
+                    _frames[ticker] = _df
+            except Exception:
+                pass
+        reanchor_before_full_rewrite(_frames, log)
         for ticker in batch:
             try:
                 if is_multi:
@@ -1511,24 +1777,14 @@ def _refetch_single_batch(tickers: list[str], log=print) -> None:
                 row_is_final = is_final_session and (as_of >= expected_date)
                 storage.save_tech_indicators(ticker, as_of, fields, row_is_final)
 
-                _last_stored = _max_dates.get(ticker)
-                _since = None
-                if not _price_history_needs_full_reupload(
-                    _last_stored, _stored_closes.get((ticker, _last_stored)), df
-                ):
-                    _since = (pd.Timestamp(_last_stored) - pd.Timedelta(days=10)).date().isoformat()
-                storage.save_price_history(ticker, _extract_price_rows(df, since=_since))
+                storage.save_price_history(ticker, _extract_price_rows(df))
                 storage.mark_tech_finalized(ticker, as_of)
 
-                # Only record depth-confirmation when the FULL returned range
-                # was actually written (_since is None) -- a tail-only write
-                # doesn't establish full depth for a ticker that didn't
-                # already have it, and this always downloads the full 10y
-                # window regardless of which write path was taken.
-                if _since is None:
-                    _valid_dates = df.dropna(subset=["Close"]).index
-                    if len(_valid_dates):
-                        _depth_updates[ticker] = _valid_dates.min().date().isoformat()
+                # The full returned range was written, so this establishes (and
+                # re-baselines, see ADJ_BASELINE_SINCE) the ticker's depth.
+                _valid_dates = df.dropna(subset=["Close"]).index
+                if len(_valid_dates):
+                    _depth_updates[ticker] = _valid_dates.min().date().isoformat()
             except Exception as e:
                 log(f"  [tech] Re-fetch compute error for {ticker}: {e}")
 

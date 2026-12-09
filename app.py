@@ -129,6 +129,26 @@ def _export_scan_cache(why: str) -> int:
         return 0
 
 
+def _export_etf_cache(why: str) -> int:
+    """Write daily_email/reports/etf_cache.json for the Daily Scan email's ETF
+    lists. Same arrangement and the same never-raise contract as
+    _export_scan_cache: the newsletter process cannot open DuckDB while this
+    app holds it, so the app exports on its behalf. Returns rows exported."""
+    try:
+        nc = _newsletter_ctl()
+        con = storage._conn()
+        try:
+            meta = nc.refresh_etf_cache(con)
+        finally:
+            del con                      # release the locked cursor promptly
+        n = int(meta.get("n_etfs") or 0)
+        _slog(f"[etf-export] {why}: {n} ETF(s), close {meta.get('close_date')}")
+        return n
+    except Exception as e:
+        _slog(f"[etf-export] {why}: failed: {e}")
+        return 0
+
+
 def _newsletter_ctl():
     """Import daily_email/newsletter_control.py lazily.
 
@@ -2086,6 +2106,14 @@ def scan_thread_func(tickers, analysis_dt, daily_date, weekly_date,
     with _scan_state.PROC_SCAN_LOCK:
         if _scan_state.PROC_SCAN is not None and _scan_state.PROC_SCAN.get("stop_event") is stop_event:
             _scan_state.PROC_SCAN = None
+
+    # Run the scheduler's check now rather than at its next 5-minute tick: if
+    # this completed the day's scan, the stale retry / ETF refresh start
+    # immediately, which is what lets the Daily Scan email carry same-day ETF
+    # lists without waiting an extra newsletter slot. A no-op before 16:30 ET
+    # and when the auto-scan is switched off.
+    if not stop_event.is_set():
+        _auto_scan_poll_serialised("post-scan")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4261,6 +4289,12 @@ def _render_newsletter_panel() -> None:
             st.caption(f"**Scan email** ready · {_sc['n_scanned']:,}"
                        + (f"/{_sc['n_universe']:,}" if _sc["n_universe"] else "")
                        + " scanned")
+        if _sc.get("etf_wait") and not _sc["sent"]:
+            st.caption(f"**ETF lists** ⏳ {_sc['etf_wait']}")
+        elif _sc.get("etf_close"):
+            st.caption(f"**ETF lists** {_sc['etf_n']:,} ETFs · close {_sc['etf_close']}")
+        else:
+            st.caption("**ETF lists** no ETF data exported yet")
     st.caption(f"**To** {', '.join(recips)}" if recips
                else "**To** ⚠️ no recipients configured")
 
@@ -4308,8 +4342,9 @@ def _render_newsletter_panel() -> None:
             del _con
         except Exception as _exc:
             _slog(f"[newsletter] universe cache refresh failed: {_exc}")
-        # Same reasoning for the scan snapshot the Daily Scan email reads.
+        # Same reasoning for the scan and ETF snapshots the Daily Scan email reads.
         _n_scan = _export_scan_cache("send-now")
+        _export_etf_cache("send-now")
         ok, msg = nc.start_manual_run(force=_force, email=True)
         if ok and _n_uni:
             msg = (f"{msg} Caches refreshed ({_n_uni:,} stocks, "
@@ -4461,6 +4496,22 @@ with st.sidebar:
         help="Automatically scans all tickers.txt tickers ~30 min after NYSE close "
              "on trading days, as long as this Streamlit process is running.",
         on_change=_on_auto_scan_toggle,
+    )
+
+    def _on_etf_auto_toggle() -> None:
+        p = _load_prefs()
+        p["etf_auto_refresh"] = st.session_state["etf_auto_refresh_cb"]
+        _save_prefs(p)
+
+    st.checkbox(
+        "Refresh ETFs after the daily scan",
+        value=_load_prefs().get("etf_auto_refresh", True),
+        key="etf_auto_refresh_cb",
+        help="Once the stock scan for a session is done, fetch the liquid ETF "
+             "universe (~3,700 funds, ~20 min) so the ETF Screen and the Daily "
+             "Scan email's ETF lists are current. While this is on, the Daily "
+             "Scan email waits for it until 19:00 ET.",
+        on_change=_on_etf_auto_toggle,
     )
 
     run_btn      = st.button("▶ Run Market Scan", type="primary", width="stretch")
@@ -5020,6 +5071,7 @@ def _auto_scan_poll() -> None:
         _slog(f"[auto-scan] SKIP  already done  {len(already_done)}/{len(all_tickers)} "
               f"tickers scanned/skipped since {cutoff_str}")
         _auto_stale_retry(set(all_tickers))
+        _auto_etf_refresh()
         return
 
     label = f"Auto scan 4:30pm ET — {len(ticker_list)} tickers ({len(already_done)} already run)"
@@ -5079,13 +5131,85 @@ def _auto_stale_retry(universe: set[str]) -> None:
     _launch_scan_headless(behind, label, fetch_peers=False, vpn_rotate=False)
 
 
+_AUTO_ETF_MAX_ATTEMPTS = 2
+_AUTO_ETF_SPACING_SECS = 30 * 60
+# Share of the fetch universe that must already have the session's bar for the
+# refresh to count as done. Not 100%: ~20-30 funds a day return nothing
+# (delistings, renames) and would otherwise relaunch the fetch every poll.
+_AUTO_ETF_DONE_SHARE = 0.90
+
+
+def _auto_etf_refresh() -> None:
+    """Fetch the liquid ETF universe once the day's stock scan is done.
+
+    Reached only from _auto_scan_poll's "already done" branch (after the stale
+    retry, which goes first), so it never competes with the stock scan for
+    YF_DL_LOCK and the DuckDB writer. The fetch is the same one the ETF tab's
+    Fetch button starts (liquid universe, 30-day profile age), under the
+    _ETF_FETCH_STATE key "auto" so the tab can show its progress. It ends by
+    exporting etf_cache.json, which the Daily Scan email reads -- the email
+    waits for it until 19:00 ET while this is enabled.
+
+    Measured Dec 2026: ~20 min for ~3,700 ETFs once incremental, the first run
+    (one-time full rewrite of every history) a few minutes longer.
+    """
+    if not _load_prefs().get("etf_auto_refresh", True):
+        return
+    from market_calendar import last_completed_trading_day
+    target = last_completed_trading_day()
+    if not target:
+        return
+    with _scan_state.PROC_SCAN_LOCK:
+        if _scan_state.PROC_SCAN is not None or _scan_state.ETF_FETCH_RUNNING:
+            return
+    st_ = _scan_state.AUTO_ETF
+    if st_["date"] != target:
+        st_.update(date=target, attempts=0, last=0.0)
+    if st_["attempts"] >= _AUTO_ETF_MAX_ATTEMPTS:
+        return
+    if st_["last"] and time.monotonic() - st_["last"] < _AUTO_ETF_SPACING_SECS:
+        return
+
+    universe, _dropped = _etf_liquid_universe(load_etf_list())
+    if not universe:
+        return
+    try:
+        latest = storage.get_latest_tech_dates(universe)
+        have = sum(1 for d, _ in latest.values() if d == target)
+    except Exception as e:
+        _slog(f"[etf-auto] could not read ETF dates ({e}) -- fetching anyway")
+        have = 0
+    if have >= _AUTO_ETF_DONE_SHARE * len(universe):
+        return                                   # already refreshed for target
+
+    st_["attempts"] += 1
+    st_["last"] = time.monotonic()
+    refused = _start_etf_fetch("auto", universe)
+    if refused:
+        _slog(f"[etf-auto] not started: {refused}")
+    else:
+        _slog(f"[etf-auto] LAUNCHED attempt {st_['attempts']}/{_AUTO_ETF_MAX_ATTEMPTS} "
+              f"for {target}: {len(universe)} ETFs ({have} already current, "
+              f"{_dropped} below the liquidity floor)")
+
+
+def _auto_scan_poll_serialised(caller: str) -> None:
+    """_auto_scan_poll under scan_state.AUTO_POLL_LOCK -- see there for why.
+    Never raises (both callers are background threads)."""
+    if not _scan_state.AUTO_POLL_LOCK.acquire(blocking=False):
+        return
+    try:
+        _auto_scan_poll()
+    except Exception:
+        _slog(f"[auto-scan] {caller} poll failed: {traceback.format_exc()}")
+    finally:
+        _scan_state.AUTO_POLL_LOCK.release()
+
+
 def _auto_scan_loop() -> None:
     while True:
         time.sleep(_AUTO_SCAN_POLL_SECS)
-        try:
-            _auto_scan_poll()
-        except Exception:
-            _slog(f"[auto-scan] poll failed: {traceback.format_exc()}")
+        _auto_scan_poll_serialised("scheduled")
 
 
 if _scan_state.start_thread_once("auto-scan-scheduler", _auto_scan_loop):
@@ -5825,7 +5949,7 @@ _ETF_FETCH_STATE = _scan_state.ETF_FETCH
 
 
 def _start_etf_fetch(tab_id: str, tickers: list[str],
-                     profile_max_age_days: int = 7) -> str | None:
+                     profile_max_age_days: int = 30) -> str | None:
     """Start a background ETF fetch. Returns None on success, or a reason string
     if it was refused (a stock scan is already running -- see
     scan_state.ETF_FETCH_RUNNING for why the two must not overlap)."""
@@ -5875,6 +5999,10 @@ def _start_etf_fetch(tab_id: str, tickers: list[str],
             with _scan_state.PROC_SCAN_LOCK:
                 _scan_state.ETF_FETCH_RUNNING = False
             _slog("[etf] FETCH END")
+            # Snapshot for the Daily Scan email's ETF lists (the newsletter
+            # cannot open DuckDB while this app runs). After the flag is
+            # cleared, so a slow export never blocks the auto-scan.
+            _export_etf_cache(f"after ETF fetch ({tab_id})")
 
     th = threading.Thread(target=_run, name=f"etf-fetch-{tab_id}", daemon=True)
     _ETF_FETCH_STATE[tab_id] = {"thread": th, "stop": stop, "log": log_lines,
@@ -5992,12 +6120,20 @@ def _render_etf_fetch_progress(tab_id: str) -> None:
                        + (f", {_pf:,} without a fund profile" if _pf else "")
                        + f" · {_etf_fmt_secs(time.time() - state.get('started', time.time()))} total")
             _skipped, _tail = r.get("profile_skipped", 0), r.get("history_tail_only", 0)
-            if _skipped or _tail:
+            _cur, _defer = r.get("already_current", 0), r.get("profile_deferred", 0)
+            _div = r.get("dividend_reanchored", 0)
+            if _skipped or _tail or _cur:
+                _why = ", ".join(f"{v:,} {k}" for k, v in
+                                 (r.get("full_reasons") or {}).items())
                 st.caption(
-                    f"Reused: **{_skipped:,}** fund profiles already fresh · "
-                    f"**{_tail:,}** price histories written as tail-only "
-                    f"(vs {r.get('history_full', 0):,} full) · "
-                    f"{r.get('history_rows', 0):,} price rows written")
+                    f"Reused: **{_skipped:,}** fund profiles still fresh"
+                    + (f" ({_defer:,} due but deferred to later runs)" if _defer else "")
+                    + f" · **{_tail:,}** price histories updated incrementally "
+                    f"vs {r.get('history_full', 0):,} rewritten in full"
+                    + (f" ({_why})" if _why else "")
+                    + (f" · {_cur:,} already had the latest bar" if _cur else "")
+                    + (f" · {_div:,} re-anchored for a dividend" if _div else "")
+                    + f" · {r.get('history_rows', 0):,} price rows written")
             if r.get("errors"):
                 with st.expander(f"{len(r['errors'])} failed"):
                     _etf_render_error_groups(r["errors"])
@@ -6036,9 +6172,14 @@ def render_etf_tab(tab_id: str) -> None:
     _etf_universe = load_etf_list()
     state = _ETF_FETCH_STATE.get(tab_id)
     running = bool(state and state["thread"].is_alive())
+    # The after-scan refresh (_auto_etf_refresh) runs under its own key. Show
+    # it here too, or a fetch started by the scheduler is invisible and the
+    # Fetch button looks usable while _start_etf_fetch would refuse it.
+    auto_state = _ETF_FETCH_STATE.get("auto") if tab_id != "auto" else None
+    auto_running = bool(auto_state and auto_state["thread"].is_alive())
     # Stays open while a fetch runs so the controls (Stop) remain reachable;
     # the progress panel itself is rendered below, never inside the expander.
-    with st.expander("⏬ Fetch / refresh ETF data", expanded=running):
+    with st.expander("⏬ Fetch / refresh ETF data", expanded=running or auto_running):
         _tk_raw = st.text_input(
             "Tickers (comma/space separated) — leave blank to fetch the whole "
             f"etfs.txt universe ({len(_etf_universe)} ETFs)",
@@ -6057,15 +6198,19 @@ def render_etf_tab(tab_id: str) -> None:
         with oc2:
             _prof_age = st.number_input(
                 "Refetch fund profile after (days)", min_value=0, max_value=365,
-                value=7, step=1, key=f"etf_prof_age_{tab_id}",
+                value=30, step=1, key=f"etf_prof_age_{tab_id}",
                 help="Expense ratio, category, AUM, holdings and sector weights "
                      "change quarterly at most; re-pulling them costs 2 Yahoo "
-                     "calls per ticker (~46% of a full run). 0 = always refetch.",
+                     "calls per ticker, which is most of an incremental run. "
+                     "At most 250 due profiles are refreshed per run, oldest "
+                     "(and missing) first; the rest wait for the next run. "
+                     "NAV and Avg Volume come from the profile, so they can be "
+                     "this many days old. 0 = always refetch, no cap.",
             )
         fc1, fc2, fc3 = st.columns([1, 1, 3])
         with fc1:
-            if st.button("Fetch", key=f"etf_fetch_btn_{tab_id}", disabled=running,
-                         type="primary"):
+            if st.button("Fetch", key=f"etf_fetch_btn_{tab_id}",
+                         disabled=running or auto_running, type="primary"):
                 _tks = [t.strip().upper() for t in
                         (_tk_raw or "").replace(",", " ").split() if t.strip()]
                 _explicit = bool(_tks)
@@ -6094,17 +6239,34 @@ def render_etf_tab(tab_id: str) -> None:
         with fc2:
             if running and st.button("Stop", key=f"etf_stop_{tab_id}"):
                 state["stop"].set()
+            elif auto_running and st.button("Stop auto refresh",
+                                            key=f"etf_stop_auto_{tab_id}"):
+                auto_state["stop"].set()
         with fc3:
-            if running and st.button("↻ Refresh status", key=f"etf_refresh_{tab_id}"):
+            if (running or auto_running) and st.button(
+                    "↻ Refresh status", key=f"etf_refresh_{tab_id}"):
                 st.rerun()
         if running:
             st.caption(f"A fetch of {state.get('total') or state.get('n', 0):,} "
                        "tickers is running — progress is below.")
+        elif auto_running:
+            st.caption(f"The after-scan ETF refresh "
+                       f"({auto_state.get('total') or auto_state.get('n', 0):,} "
+                       "tickers) is running — progress is below. Switch it off "
+                       "with the sidebar's 'Refresh ETFs after the daily scan'.")
 
     # Progress panel: outside the expander, and BEFORE the "no data yet" return
     # below, so the first-ever fetch (which has nothing to screen) still shows it.
     if state:
         _render_etf_fetch_progress(tab_id)
+    # The scheduler's run: while it is going, and for the rest of the evening
+    # so its result (and any failures) can still be read.
+    if auto_state and (auto_running or
+                       time.time() - auto_state.get("started", 0) < 12 * 3600):
+        st.caption("**After-scan auto refresh** (started "
+                   + datetime.fromtimestamp(auto_state.get("started", 0),
+                                            tz=CST).strftime("%H:%M CST") + ")")
+        _render_etf_fetch_progress("auto")
 
     # ── Load stored ETF data ──────────────────────────────────────────────────
     etf_tickers = storage.get_etf_tickers()

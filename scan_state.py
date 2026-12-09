@@ -46,6 +46,19 @@ DATA_VERSION: int = 0
 # reset the attempt cap and relaunch every 5-minute poll.
 AUTO_STALE: dict = {"date": None, "attempts": 0, "last": 0.0}
 
+# Same bookkeeping for app.py's _auto_etf_refresh (the liquid-ETF fetch that
+# follows the day's stock scan). Capped separately: a stale retry must not use
+# up the ETF refresh's attempts or the other way round.
+AUTO_ETF: dict = {"date": None, "attempts": 0, "last": 0.0}
+
+# Serialises _auto_scan_poll. It has two callers -- the 5-minute scheduler
+# thread and the end of every scan (so the stale retry / ETF refresh follow a
+# finished scan at once instead of up to 5 min later) -- and the poll's
+# check-then-launch is not atomic: two overlapping polls could both see "no
+# scan running" and launch twice. A poll that finds the lock taken just skips;
+# the other one is doing the same work.
+AUTO_POLL_LOCK = threading.Lock()
+
 # ETF screener fetch state, keyed by tab id:
 #   {tab_id: {"thread", "stop", "log", "result", "n", "done", "total",
 #             "ok", "failed", "profile_failed", "ticker", "elapsed", "eta",

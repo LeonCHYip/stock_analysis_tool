@@ -2316,12 +2316,37 @@ def save_price_history(ticker: str, rows: list[tuple]) -> None:
     con = _conn()
     if len(rows[0]) >= 7:
         # Full OHLCV + adj_close: (date, open, high, low, close, adj_close, volume)
-        con.executemany(
-            "INSERT OR REPLACE INTO price_history "
-            "(ticker, date, open, high, low, close, adj_close, volume) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [(ticker, r[0], r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows],
-        )
+        #
+        # One set-based INSERT from a DataFrame, not executemany: DuckDB runs
+        # executemany as one prepared statement PER ROW, which measured ~2.9 ms
+        # a row against this ~9.6M-row table (2.2 s for a 758-row ETF history,
+        # ~7 s for a 10-year stock), versus ~5-10 ms for the whole frame. That
+        # made a full re-upload so expensive that the fetchers avoided it and
+        # wrote tails only -- which is how stored adj_close drifted out of step
+        # with Yahoo after every dividend (see technical_fetcher.check_window).
+        # Nullable dtypes so a missing value is stored as NULL, never NaN.
+        import pandas as pd          # local: storage has no other pandas use
+        frame = pd.DataFrame({
+            "ticker":    [ticker] * len(rows),
+            "date":      [r[0] for r in rows],
+            "open":      pd.array([r[1] for r in rows], dtype="Float64"),
+            "high":      pd.array([r[2] for r in rows], dtype="Float64"),
+            "low":       pd.array([r[3] for r in rows], dtype="Float64"),
+            "close":     pd.array([r[4] for r in rows], dtype="Float64"),
+            "adj_close": pd.array([r[5] for r in rows], dtype="Float64"),
+            "volume":    pd.array([r[6] for r in rows], dtype="Int64"),
+        })
+        _name = f"_ph_rows_{threading.get_ident()}"
+        con.register(_name, frame)
+        try:
+            con.execute(
+                "INSERT OR REPLACE INTO price_history "
+                "(ticker, date, open, high, low, close, adj_close, volume) "
+                f"SELECT ticker, CAST(date AS DATE), open, high, low, close, "
+                f"adj_close, volume FROM {_name}"
+            )
+        finally:
+            con.unregister(_name)
     elif len(rows[0]) >= 6:
         # Full OHLCV, no adj_close: (date, open, high, low, close, volume)
         con.executemany(
@@ -3007,6 +3032,96 @@ def get_price_history_close_at(tickers_dates: list[tuple[str, str]]) -> dict[tup
     return {(r[0], r[1]): r[2] for r in rows}
 
 
+def get_price_history_since(tickers: list[str], since_date: str,
+                            until_date: str | None = None
+                            ) -> dict[str, dict[str, tuple[float | None, float | None]]]:
+    """Return {ticker: {date_str: (close, adj_close)}} for stored rows dated
+    on/after `since_date` (and on/before `until_date`, if given). The anchor
+    read for technical_fetcher.check_window and the full-download
+    re-anchoring: a changed close at an overlapping date means a split, a
+    changed adj_close means a dividend. One batched query per caller batch."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    params: list = list(tickers) + [since_date]
+    cond = "date >= CAST(? AS DATE)"
+    if until_date is not None:
+        cond += " AND date <= CAST(? AS DATE)"
+        params.append(until_date)
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(date AS TEXT), close, adj_close FROM price_history "
+        f"WHERE ticker IN ({placeholders}) AND {cond}",
+        params,
+    ).fetchall()
+    out: dict[str, dict[str, tuple]] = {}
+    for t, d, c, ac in rows:
+        out.setdefault(t, {})[d] = (c, ac)
+    return out
+
+
+def reanchor_price_history_before(items: list[tuple[str, str, float, float]]) -> int:
+    """Rescale every stored row OLDER than a date, per ticker, in one statement.
+
+    `items`: (ticker, before_date, close_factor, adj_factor).
+      * adj_factor multiplies adj_close. A dividend (or ETF distribution) makes
+        Yahoo restate Adj Close for EVERY earlier day by the same factor, while
+        Close stays put; fresh_adj / stored_adj at an overlap date is exactly
+        that factor, so applying it here keeps the stored series continuous
+        with the freshly downloaded one.
+      * close_factor multiplies open/high/low/close and divides volume -- the
+        split case, where Yahoo restates the raw columns too. It is 1.0 on the
+        incremental path (a split there routes to a full download instead) and
+        only differs for rows older than a full download's window.
+    Values are re-rounded to the 4 dp _extract_price_rows stores. Returns the
+    number of tickers touched."""
+    items = [(t, d, float(cf), float(af)) for t, d, cf, af in items
+             if t and d and cf and af and (cf != 1.0 or af != 1.0)]
+    if not items:
+        return 0
+    import pandas as pd          # local: storage has no other pandas use
+    frame = pd.DataFrame(items, columns=["ticker", "before", "cf", "af"])
+    con = _conn()
+    _name = f"_ph_anchor_{threading.get_ident()}"
+    con.register(_name, frame)
+    try:
+        con.execute(f"""
+            UPDATE price_history AS p SET
+                open      = ROUND(p.open  * f.cf, 4),
+                high      = ROUND(p.high  * f.cf, 4),
+                low       = ROUND(p.low   * f.cf, 4),
+                close     = ROUND(p.close * f.cf, 4),
+                adj_close = ROUND(p.adj_close * f.af, 4),
+                volume    = CASE WHEN f.cf = 1.0 THEN p.volume
+                                 ELSE CAST(ROUND(p.volume / f.cf) AS BIGINT) END
+            FROM {_name} AS f
+            WHERE p.ticker = f.ticker AND p.date < CAST(f.before AS DATE)
+        """)
+    finally:
+        con.unregister(_name)
+    return len(items)
+
+
+def get_latest_tech_dates(tickers: list[str]) -> dict[str, tuple[str, str | None]]:
+    """Return {ticker: (latest as_of_date, computed_at as text)} from
+    tech_indicators. Lets the ETF fetch skip tickers whose bar for the last
+    completed session was already computed after that session's close (a
+    re-run after Stop, or a second click the same night). computed_at rather
+    than is_finalized: a run after midnight stores is_finalized=FALSE for a
+    perfectly final bar, and the finalize loop flips intraday rows to TRUE."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(as_of_date AS TEXT), CAST(computed_at AS TEXT) "
+        f"FROM tech_indicators WHERE ticker IN ({placeholders}) "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY as_of_date DESC) = 1",
+        tickers,
+    ).fetchall()
+    return {r[0]: (r[1], r[2]) for r in rows}
+
+
 def get_price_history_before(tickers: list[str], before_date: str,
                               min_date: str | None = None) -> dict[str, list[tuple]]:
     """Return {ticker: [(date_str, open, high, low, close, adj_close, volume), ...]}
@@ -3051,6 +3166,25 @@ def get_ticker_history_depth(tickers: list[str]) -> dict[str, str]:
     rows = con.execute(
         f"SELECT ticker, CAST(earliest_date AS TEXT) FROM ticker_history_depth "
         f"WHERE ticker IN ({placeholders})",
+        tickers,
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def get_ticker_history_synced_at(tickers: list[str]) -> dict[str, str]:
+    """Return {ticker: updated_at as 'YYYY-MM-DD HH:MM:SS...'} -- when each
+    ticker's last FULL download rewrote its stored history. technical_fetcher
+    compares it against ADJ_BASELINE_SINCE: a full rewrite before that date
+    predates dividend re-anchoring, so the stored adj_close may be a patchwork
+    of different adjustment dates and must be rewritten once. Tickers with no
+    depth row are absent."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(updated_at AS TEXT) FROM ticker_history_depth "
+        f"WHERE ticker IN ({placeholders}) AND updated_at IS NOT NULL",
         tickers,
     ).fetchall()
     return {r[0]: r[1] for r in rows}
