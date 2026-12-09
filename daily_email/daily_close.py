@@ -1214,12 +1214,17 @@ Stocks:
 # Tried in order; the first that answers wins. Newer keys cannot access
 # gemini-2.5-flash at all ("no longer available to new users"), and individual
 # models return transient 503s, so an unattended nightly job needs a fallback.
-REASON_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest"]
+# Flash-Lite goes last: it is served from separate capacity and often still
+# answers when every Flash model is "high demand" (2026-12-06: 12 minutes of
+# 503/504 on all three Flash models). A name a key cannot use returns a 4xx
+# and is dropped after one try, so an extra entry costs nothing.
+REASON_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest",
+                 "gemini-flash-lite-latest"]
 # Gemini 503s ("high demand") are frequent and can persist for minutes. A fixed
 # 3-attempts-per-model budget burned out in 90 s during a real run and lost the
 # reasons, so retries are bounded by a total deadline with growing backoff
 # instead -- the job is unattended and can afford to wait.
-REASON_DEADLINE_S = 360
+REASON_DEADLINE_S = 600              # was 360; outages often clear within ~10 min
 GEMINI_TIMEOUT_MS = 120_000          # per call; a normal reasons call takes ~15-30 s
 REASON_BACKOFFS = [5, 15, 30, 60, 60]
 
@@ -1263,8 +1268,13 @@ def _gemini_json(prompt: str, *, label: str, model: str | None = None,
                 last_exc = exc
                 # Timeouts are transient too: 2026-10-02 a ReadTimeout (the Mac
                 # slept mid-call) was read as "rejected" and dropped the model.
-                transient = (any(c in str(exc) for c in ("503", "429", "UNAVAILABLE",
-                                                         "timed out"))
+                # 500/504/DEADLINE_EXCEEDED are capacity errors too. Before
+                # 2026-12 a 504 counted as a rejection and dropped the model for
+                # the rest of the run, so one bad minute emptied the whole list.
+                transient = (any(c in str(exc) for c in (
+                                 "503", "429", "500", "504", "UNAVAILABLE",
+                                 "DEADLINE_EXCEEDED", "INTERNAL", "overloaded",
+                                 "timed out"))
                              or "Timeout" in type(exc).__name__
                              or "Connect" in type(exc).__name__)
                 if not transient:
