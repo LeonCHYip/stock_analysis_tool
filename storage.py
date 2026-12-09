@@ -22,6 +22,11 @@ from zoneinfo import ZoneInfo
 
 import duckdb
 
+try:  # optional append-only status-change log for other local tools; must never break the scanner
+    import status_log
+except Exception:
+    status_log = None
+
 DB_PATH = Path(__file__).parent / "stock_analysis_v2.duckdb"
 
 _backfills_done: bool = False  # run heavy backfills only once per Python process
@@ -1492,6 +1497,60 @@ def get_all_etf_profiles(tickers: list[str]) -> dict[str, dict]:
     return {dict(zip(cols, r))["ticker"]: dict(zip(cols, r)) for r in rows}
 
 
+def get_etf_profile_max_dates(tickers: list[str]) -> dict[str, str]:
+    """Return {ticker: latest etf_profile.fetch_date} for tickers that have one.
+
+    Lets the ETF fetch skip re-pulling fund fundamentals it already has: expense
+    ratio, category, fund family, AUM, trailing returns, asset-class splits and
+    holdings are quarterly-ish data, but they used to be re-fetched for every
+    ticker on every run -- 2 serial Yahoo calls each, ~46% of a 5h36m full-
+    universe run. Tickers with no profile row are absent, so callers fetch them.
+    One batched query per caller batch."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    con = _conn()
+    rows = con.execute(
+        f"SELECT ticker, CAST(MAX(fetch_date) AS TEXT) FROM etf_profile "
+        f"WHERE ticker IN ({placeholders}) GROUP BY ticker",
+        tickers,
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def get_etf_liquidity_screen(min_aum: float,
+                             min_avg_volume: float) -> dict[str, bool]:
+    """Return {ticker: passes_screen} from each ETF's LATEST etf_profile row.
+
+    `passes` is True when aum >= min_aum OR avg_volume >= min_avg_volume (either
+    one is enough -- a cheap new fund can be liquid before it is large, and a
+    large fund can be thinly traded). A ticker whose stored aum AND avg_volume
+    are both NULL passes: unknown is not a reason to drop it.
+
+    Tickers with no profile row at all are ABSENT from the result, not False --
+    callers must treat missing as "keep" so a newly listed fund still gets
+    fetched (and thereby gains the profile row that screens it next time).
+
+    etfs.txt is the raw NASDAQ directory classification (ETFs + ETNs + CEFs +
+    BDCs, ~5,700 names) with a long tail of funds trading a few hundred shares a
+    day, for which a trend screen means nothing."""
+    con = _conn()
+    rows = con.execute(
+        """
+        SELECT p.ticker,
+               (COALESCE(p.aum, 0) >= ?
+                OR COALESCE(p.avg_volume, 0) >= ?
+                OR (p.aum IS NULL AND p.avg_volume IS NULL)) AS passes
+        FROM etf_profile p
+        INNER JOIN (SELECT ticker, MAX(fetch_date) AS fd
+                    FROM etf_profile GROUP BY ticker) l
+          ON p.ticker = l.ticker AND p.fetch_date = l.fd
+        """,
+        [min_aum, min_avg_volume],
+    ).fetchall()
+    return {r[0]: bool(r[1]) for r in rows}
+
+
 # ── Peer cache ────────────────────────────────────────────────────────────────
 
 def get_cached_peer_valuations(ticker: str,
@@ -1559,12 +1618,18 @@ def save_comment_for_ticker(ticker: str, comment: str) -> None:
 
 
 def save_status_for_ticker(ticker: str, status: str) -> None:
-    """Update status for ALL analysis_runs rows of this ticker."""
+    """Update status for ALL analysis_runs rows of this ticker.
+
+    Also appends the change to exports/status_log.jsonl for ~/Code/trade_journal
+    (see status_log.py; it never raises and only reads before the UPDATE)."""
     con = _conn()
+    prev_status, close = status_log.context(con, ticker, status) if status_log else (None, None)
     con.execute(
         "UPDATE analysis_runs SET status = ? WHERE ticker = ?",
         [status, ticker],
     )
+    if status_log:
+        status_log.append(ticker, status, prev_status, close)
 
 
 def save_source_for_ticker(ticker: str, source: str) -> None:

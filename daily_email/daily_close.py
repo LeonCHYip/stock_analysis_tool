@@ -9,8 +9,9 @@ SMTP.  Four sections:
                          XLE, plus gold and crypto in their own block.
   2. Sector ETFs      -- the 11 SPDR sector funds: daily move, 5d/3m/1y price
                          and volume, and where price sits against MA20/50/200.
-  3. SOXL             -- RSI(14), daily move, and the top-5/bottom-5 movers
-                         among its semiconductor constituents.
+  3. SOXL             -- RSI(14), daily move, a constituent map (RSI vs
+                         distance from 52w high, see soxx_map.py) and the
+                         top-5/bottom-5 movers among its constituents.
   4. Large-cap movers -- top-10 winners and losers among $10B+ stocks
                          (ex-ETFs), with sector, industry, a one-line reason
                          and news headlines from the last 48 hours.
@@ -65,6 +66,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import config
 import market_calendar as mc
 import news_fetcher
+import soxx_map
 # The repo's shared curl_cffi session. yfinance 1.x otherwise builds a new
 # session per download and destroys the previous one, whose native handle
 # aborts the process on GC (see yf_session.py) -- the same SIGABRT that killed
@@ -158,10 +160,11 @@ SOXX_MOVERS_N = 5
 # rather than listing tickers. Hand-maintained alongside soxx_holdings.txt;
 # anything missing falls back to "other".
 SOXX_SEGMENTS = {
-    "MU": "memory", "RMBS": "memory",
+    "MU": "memory", "RMBS": "memory", "SKHY": "memory",
     "TSM": "foundry", "UMC": "foundry", "ASX": "foundry/packaging",
-    "GFS": "foundry",
-    "NVDA": "GPU/accelerator", "AMD": "GPU/accelerator", "ALAB": "AI interconnect",
+    "GFS": "foundry", "TSEM": "foundry",
+    "NVDA": "GPU/accelerator", "AMD": "GPU/accelerator", "CBRS": "GPU/accelerator",
+    "ALAB": "AI interconnect",
     "CRDO": "AI interconnect", "MRVL": "AI interconnect", "AVGO": "AI interconnect",
     "INTC": "CPU", "ARM": "CPU IP", "QCOM": "mobile SoC",
     "AMAT": "equipment", "KLAC": "equipment", "LRCX": "equipment",
@@ -286,7 +289,8 @@ def load_soxx_meta(con, tickers: list[str]) -> dict[str, dict]:
                    COALESCE(TRY(json_extract_string(f.raw_info_json, '$.longName')),
                             TRY(json_extract_string(f.raw_info_json, '$.shortName'))) AS name,
                    TRY(json_extract_string(f.raw_info_json, '$.sector'))    AS sector,
-                   TRY(json_extract_string(f.raw_info_json, '$.industry'))  AS industry
+                   TRY(json_extract_string(f.raw_info_json, '$.industry'))  AS industry,
+                   f.market_cap
             FROM fundamentals f
             JOIN latest l ON f.ticker = l.ticker AND f.fetch_date = l.fd
         """, [tickers]).fetchall()
@@ -294,7 +298,10 @@ def load_soxx_meta(con, tickers: list[str]) -> dict[str, dict]:
         log(f"WARN: SOXX metadata query failed ({type(exc).__name__}: {exc}).")
         return _read_soxx_meta_cache()
 
-    meta = {r[0]: {"name": r[1] or "", "sector": r[2] or "", "industry": r[3] or ""}
+    # market_cap sizes the dots on the constituent map (no market-cap screen
+    # here, so sub-$10B names get a real size too).
+    meta = {r[0]: {"name": r[1] or "", "sector": r[2] or "", "industry": r[3] or "",
+                   "market_cap": _safe(r[4])}
             for r in rows}
     missing = [t for t in tickers if t not in meta]
     if missing:
@@ -576,17 +583,115 @@ def load_soxx_holdings(con) -> list[str]:
 HOLDINGS_SOURCE = ("https://www.direxion.com/product/"
                    "daily-semiconductor-bull-bear-3x-etfs?keyword=SOXL"
                    "  (see 'All Index Holdings')")
+
+# iShares' own holdings CSV for SOXX (portfolioId 239705). Unlike the iShares
+# product page (HTML) this "varnish-api" document endpoint answers a plain GET
+# with text/csv. OMIT asOfDate: without it the endpoint serves the latest file;
+# a date with no published file returns a body whose as-of reads "-".
+ISHARES_HOLDINGS_URL = (
+    "https://www.blackrock.com/varnish-api/blk-one01-product-data/product-data/"
+    "api/v1/get-fund-document?appType=PRODUCT_PAGE&appSubType=ISHARES"
+    "&targetSite=us-ishares&locale=en_US&portfolioId=239705&userType=individual"
+    "&component=holdings")
+# BlackRock symbol -> Yahoo symbol, for names where they differ. NXP
+# Semiconductors is the known trap (Yahoo "NXP" is an unrelated ~$13 entity);
+# BlackRock currently prints NXPI, but keep the guard.
+ISHARES_TO_YAHOO = {"NXP": "NXPI"}
+HOLDINGS_MIN_NAMES = 20         # a smaller list means a broken download, not a rebalance
+
+
+def fetch_ishares_holdings() -> tuple[list[str], str] | None:
+    """(equity tickers by weight desc, as-of ISO date) from iShares, or None."""
+    import csv
+    import io
+    import urllib.request
+    try:
+        req = urllib.request.Request(ISHARES_HOLDINGS_URL, headers={
+            "User-Agent": news_fetcher._UA, "Accept": "text/csv,*/*"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read(2_000_000).decode("utf-8-sig", errors="replace")
+        m = re.search(r'Fund Holdings as of,"([^"]+)"', raw)
+        asof = datetime.strptime(m.group(1), "%b %d, %Y").date().isoformat()
+        rows = list(csv.DictReader(io.StringIO(raw[raw.index("Ticker,Name"):])))
+        eq = [r for r in rows if (r.get("Asset Class") or "").strip() == "Equity"]
+
+        def _w(r):
+            try:
+                return float((r.get("Weight (%)") or "0").replace(",", ""))
+            except ValueError:
+                return 0.0
+        eq.sort(key=_w, reverse=True)
+        tickers = []
+        for r in eq:
+            t = ISHARES_TO_YAHOO.get(r["Ticker"].strip().upper(), r["Ticker"].strip().upper())
+            if t and t not in tickers:
+                tickers.append(t)
+    except Exception as exc:
+        log(f"WARN: iShares holdings download failed ({type(exc).__name__}: {exc}) "
+            f"-- keeping {HOLDINGS_FILE.name}")
+        return None
+    if len(tickers) < HOLDINGS_MIN_NAMES:
+        log(f"WARN: iShares holdings returned only {len(tickers)} equities "
+            f"-- keeping {HOLDINGS_FILE.name}")
+        return None
+    return tickers, asof
+
+
+def refresh_holdings_file() -> bool:
+    """Rewrite soxx_holdings.txt from iShares when the membership changed.
+
+    Runs at the start of every real build (one ~6 KB request). Any failure
+    leaves the existing file untouched, so the newsletter degrades to the old
+    hand-maintained behaviour rather than losing the section. Returns True if
+    the file was rewritten.
+    """
+    got = fetch_ishares_holdings()
+    if got is None:
+        return False
+    new, asof = got
+    old = []
+    if HOLDINGS_FILE.exists():
+        text = re.sub(r"#.*", "", HOLDINGS_FILE.read_text())
+        old = [t.strip().upper() for t in re.split(r"[,\s]+", text) if t.strip()]
+    added = [t for t in new if t not in old]
+    removed = [t for t in old if t not in new]
+    # Membership only. iShares republishes daily, so rewriting on a new as-of
+    # date would churn this git-tracked file every trading day for nothing.
+    if not added and not removed:
+        return False
+
+    lines = [
+        "# SOXX constituents -- the SOXL section's universe. SOXL is a 3x swap-based",
+        "# fund holding no equities, so the holdings of an ETF on the same index stand in.",
+        "#",
+        "# AUTO-WRITTEN by daily_close.refresh_holdings_file() from iShares' SOXX",
+        "# holdings CSV; edits here are overwritten on the next change of membership.",
+        f"# as-of: {asof}   (date of the iShares file this membership change came from)",
+        f"# source: {ISHARES_HOLDINGS_URL}",
+        f"# symbol fixes applied (BlackRock -> Yahoo): {ISHARES_TO_YAHOO}",
+        "# order: index weight, largest first",
+        "",
+    ] + [", ".join(new[i:i + 10]) for i in range(0, len(new), 10)]
+    tmp = HOLDINGS_FILE.with_suffix(".txt.tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    tmp.replace(HOLDINGS_FILE)
+    log(f"HOLDINGS: refreshed from iShares (as of {asof}, {len(new)} names)"
+        + (f"; added {', '.join(added)}" if added else "")
+        + (f"; removed {', '.join(removed)}" if removed else ""))
+    unlabeled = [t for t in new if t not in SOXX_SEGMENTS]
+    if unlabeled:
+        log(f"HOLDINGS: no SOXX_SEGMENTS label for {', '.join(unlabeled)} "
+            f"-- they render as 'other'; add them to SOXX_SEGMENTS")
+    return True
 HOLDINGS_MAX_AGE_DAYS = 100     # roughly one quarterly rebalance
 
 
 def check_holdings() -> int:
     """Audit soxx_holdings.txt against every signal available locally.
 
-    There is no free automated feed for the official membership: Direxion
-    serves it from an authenticated AppSync GraphQL API behind Cloudflare,
-    iShares returns HTML instead of its holdings CSV, stockanalysis.com 403s,
-    and yfinance exposes only the top 10. So the file is curated, and this
-    command makes reviewing it cheap.
+    The file is normally kept current by refresh_holdings_file() from iShares'
+    SOXX holdings CSV (Direxion's own list sits behind an authenticated API).
+    This audit is for when that download is failing, or to sanity-check it.
     """
     con = open_db()
     holdings = load_soxx_holdings(con)
@@ -888,6 +993,83 @@ def fetch_soxl_rsi(session: str | None = None,
         return None, None
 
 
+SOXX_MAP_CID = "soxx_map"
+
+
+def fetch_soxx_map(tickers: list[str], latest: dict[str, dict] | None = None,
+                   session: str | None = None) -> dict[str, dict]:
+    """RSI / distance-from-high points for the constituent map (soxx_map.py).
+
+    period="max": the colour encodes sessions since the ALL-TIME high, which
+    needs the full history. Unadjusted (auto_adjust=False) so the highs are
+    the prices actually printed -- Yahoo's Close/High are split-adjusted
+    either way. As in fetch_soxl_rsi(), the quote close is appended when the
+    history has not published `session` yet; its High is taken as that close.
+    """
+    if not tickers:
+        return {}
+    uniq = sorted(set(tickers))
+    try:
+        with YF_DL_LOCK:
+            df = yf.download(uniq, period="max", group_by="ticker", progress=False,
+                             auto_adjust=False, threads=False, session=YF_SESSION)
+    except Exception as exc:
+        log(f"WARN: constituent map download failed ({type(exc).__name__}: {exc}).")
+        return {}
+
+    multi = isinstance(df.columns, pd.MultiIndex)
+    closes, highs = {}, {}
+    for t in uniq:
+        try:
+            sub = df[t] if multi else df
+        except (KeyError, TypeError):
+            continue
+        if sub is None or getattr(sub, "empty", True) or "Close" not in sub.columns:
+            continue
+        sub = sub[["Close", "High"]].dropna(subset=["Close"])
+        if not len(sub):
+            continue
+        q = (latest or {}).get(t) or {}
+        qc = _safe(q.get("close"))
+        if session and q.get("bar_date") == session and qc:
+            last = sub.index[-1].date().isoformat()
+            if last < session:
+                sub = pd.concat([sub, pd.DataFrame({"Close": [qc], "High": [qc]},
+                                                   index=[pd.Timestamp(session)])])
+            elif last == session:
+                sub = sub.copy()
+                sub.iloc[-1, sub.columns.get_loc("Close")] = qc
+                sub.iloc[-1, sub.columns.get_loc("High")] = max(qc, sub["High"].iloc[-1])
+        # Never let the map describe a day past the one being reported.
+        if session:
+            sub = sub[sub.index <= pd.Timestamp(session)]
+        closes[t], highs[t] = sub["Close"], sub["High"]
+    if not closes:
+        return {}
+    points = soxx_map.compute_points(pd.DataFrame(closes), pd.DataFrame(highs))
+    dropped = [t for t in uniq if t not in points]
+    if dropped:
+        log(f"  constituent map: no usable history for {', '.join(dropped)}")
+    return points
+
+
+def build_soxx_map(holdings: list[str], meta: dict[str, dict], latest: dict[str, dict],
+                   session: str) -> tuple[dict[str, dict], bytes | None]:
+    """Points + PNG for the constituent map. Never raises: a missing chart
+    must not cost the rest of the newsletter."""
+    points = fetch_soxx_map(list(holdings) + [soxx_map.INDEX_TICKER], latest, session)
+    if len(points) < 5:
+        log(f"WARN: constituent map skipped ({len(points)} usable names).")
+        return points, None
+    try:
+        png = soxx_map.render_png(points, meta, session)
+        log(f"  constituent map: {len(points)} points, {len(png) / 1024:.0f} KB PNG")
+        return points, png
+    except Exception as exc:
+        log(f"WARN: constituent map render failed ({type(exc).__name__}: {exc}).")
+        return points, None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Multi-horizon returns (5d / 3m / 1y, price and volume)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -996,6 +1178,10 @@ def attach_horizons(movers: list[dict], horizons: dict[str, dict]) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 NEWS_TIMEOUT_S = 420
+# Extra articles fetched per ticker beyond what is rendered: post-close stories
+# are newest and sort first, so without headroom they can crowd the pre-close
+# ones -- the only ones allowed to explain the move -- out of the list.
+NEWS_EXTRA_ARTICLES = 3
 # Quality gate (see build_report). A normal day prices ~98% of the universe.
 QUALITY_MIN_COVERAGE = 0.90
 QUALITY_MIN_HORIZONS = 0.50
@@ -1047,6 +1233,60 @@ def _run_news_child(spec: dict, timeout: int, label: str
         log(f"WARN: news {label} {'CRASHED' if crashed else 'failed'} "
             f"(exit {rc}: {tail[0][:120]}) -- kept {len(got)}/{len(spec['movers'])} tickers")
     return got, final is not None and rc == 0, tail[0]
+
+
+def session_close_utc(session: str) -> datetime:
+    """The regular-session close for `session` (handles early closes)."""
+    try:
+        sch = mc._NYSE.schedule(start_date=session, end_date=session)
+        if not sch.empty:
+            return sch["market_close"].iloc[0].to_pydatetime()
+    except Exception:
+        pass
+    d = date.fromisoformat(session)
+    return datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET)
+
+
+def _timing_label(delta_h: float) -> str:
+    a = abs(delta_h)
+    span = f"{max(int(a * 60), 1)}m" if a < 1 else (f"{int(a)}h" if a < 48 else f"{int(a // 24)}d")
+    return f"{span} {'after' if delta_h > 0 else 'before'} close"
+
+
+def tag_news_timing(movers: list[dict], close_utc: datetime) -> int:
+    """Stamp every article with where it falls relative to the session close.
+
+    h["after_close"] is True / False, or None when the publish time is unknown;
+    h["timing"] is a label such as "3h before close". Only after_close is False
+    may be given to Gemini as an explanation: a story published after 4pm ET
+    cannot have moved the regular-session close -- MRVL (Oct 2026) was credited
+    with rallying on its LITE bid when the bid came out after the close and the
+    stock FELL on it. Returns the number of after-close articles.
+    """
+    n_after = 0
+    seen: set[int] = set()
+    for m in movers:
+        for h in m.get("news") or []:
+            if id(h) in seen:
+                continue
+            seen.add(id(h))
+            try:
+                pub = datetime.fromisoformat(h["published"]) if h.get("published") else None
+            except (TypeError, ValueError):
+                pub = None
+            if pub is None:
+                h["after_close"], h["timing"] = None, "time unknown"
+                continue
+            delta_h = (pub - close_utc).total_seconds() / 3600
+            h["after_close"] = delta_h > 0
+            h["timing"] = _timing_label(delta_h)
+            n_after += h["after_close"]
+    return n_after
+
+
+def pre_close_news(m: dict) -> list[dict]:
+    """The articles allowed to explain the session's move."""
+    return [h for h in (m.get("news") or []) if h.get("after_close") is False]
 
 
 def attach_news(movers: list[dict], hours: int = 48, limit: int = 6,
@@ -1112,8 +1352,13 @@ def attach_news(movers: list[dict], hours: int = 48, limit: int = 6,
 _REASON_PROMPT = """You are writing a factual daily market-close briefing.
 
 For each stock below you get its one-day price move, then the news published
-about it in the last 48 hours -- headline, publisher, and where available the
-article text.
+about it in the 48 hours BEFORE the 4:00pm ET close -- headline, publisher, when
+it came out relative to the close, and where available the article text.
+
+The move is the regular session, previous close to today's close. Only news
+published before the close can explain it, so stories published after the close
+have already been removed. If an article describes an event announced "after
+the bell", "after hours" or "after the close" today, do NOT use it as a reason.
 
 For each ticker, give 1 to 3 SHORT reasons (max 20 words each) explaining why
 the stock moved, ordered most to least important, using ONLY what the articles
@@ -1140,12 +1385,17 @@ Stocks:
 # Tried in order; the first that answers wins. Newer keys cannot access
 # gemini-2.5-flash at all ("no longer available to new users"), and individual
 # models return transient 503s, so an unattended nightly job needs a fallback.
-REASON_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest"]
+# Flash-Lite goes last: it is served from separate capacity and often still
+# answers when every Flash model is "high demand" (2026-12-06: 12 minutes of
+# 503/504 on all three Flash models). A name a key cannot use returns a 4xx
+# and is dropped after one try, so an extra entry costs nothing.
+REASON_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest",
+                 "gemini-flash-lite-latest"]
 # Gemini 503s ("high demand") are frequent and can persist for minutes. A fixed
 # 3-attempts-per-model budget burned out in 90 s during a real run and lost the
 # reasons, so retries are bounded by a total deadline with growing backoff
 # instead -- the job is unattended and can afford to wait.
-REASON_DEADLINE_S = 360
+REASON_DEADLINE_S = 600              # was 360; outages often clear within ~10 min
 GEMINI_TIMEOUT_MS = 120_000          # per call; a normal reasons call takes ~15-30 s
 REASON_BACKOFFS = [5, 15, 30, 60, 60]
 
@@ -1189,8 +1439,13 @@ def _gemini_json(prompt: str, *, label: str, model: str | None = None,
                 last_exc = exc
                 # Timeouts are transient too: 2026-10-02 a ReadTimeout (the Mac
                 # slept mid-call) was read as "rejected" and dropped the model.
-                transient = (any(c in str(exc) for c in ("503", "429", "UNAVAILABLE",
-                                                         "timed out"))
+                # 500/504/DEADLINE_EXCEEDED are capacity errors too. Before
+                # 2026-12 a 504 counted as a rejection and dropped the model for
+                # the rest of the run, so one bad minute emptied the whole list.
+                transient = (any(c in str(exc) for c in (
+                                 "503", "429", "500", "504", "UNAVAILABLE",
+                                 "DEADLINE_EXCEEDED", "INTERNAL", "overloaded",
+                                 "timed out"))
                              or "Timeout" in type(exc).__name__
                              or "Connect" in type(exc).__name__)
                 if not transient:
@@ -1237,9 +1492,10 @@ def generate_reasons(movers: list[dict], model: str | None = None
             "Add it to .env to get 'why it moved' lines.")
         return {}
 
-    with_news = [m for m in movers if m.get("news")]
+    # Pre-close articles only -- see tag_news_timing.
+    with_news = [m for m in movers if pre_close_news(m)]
     if not with_news:
-        log("  reasons: no articles to summarise -- skipping Gemini call.")
+        log("  reasons: no pre-close articles to summarise -- skipping Gemini call.")
         return {}
 
     lines, with_body = [], 0
@@ -1247,13 +1503,13 @@ def generate_reasons(movers: list[dict], model: str | None = None
         lines.append(f'\n### {m["ticker"]} ({m.get("name") or m["ticker"]}, '
                      f'{m.get("sector") or "n/a"} / {m.get("industry") or "n/a"}) '
                      f'moved {m["pct_change"]:+.2f}% today.')
-        for h in m["news"]:
-            lines.append(f'- HEADLINE: {h["title"]} ({h["publisher"]}, {h["age"]})')
+        for h in pre_close_news(m):
+            lines.append(f'- HEADLINE: {h["title"]} ({h["publisher"]}, {h["timing"]})')
             if h.get("body"):
                 with_body += 1
                 lines.append(f'  TEXT: {h["body"]}')
 
-    n_articles = sum(len(m["news"]) for m in with_news)
+    n_articles = sum(len(pre_close_news(m)) for m in with_news)
     payload = "\n".join(lines)
     log(f"  reasons: sending {n_articles} articles ({with_body} with text, "
         f"~{len(payload)//4:,} tokens) for {len(with_news)} movers")
@@ -1285,8 +1541,11 @@ _NARRATIVE_PROMPT = """You are writing the semiconductor section of a daily
 market-close briefing for one reader who reads it every trading day.
 
 Below: today's SOXL move and RSI, every SOXX constituent's move grouped by
-sub-segment, the news published about them in the last 48 hours, and the
-narrative you wrote on the PREVIOUS sessions.
+sub-segment, the news published about them in the 48 hours before today's
+4:00pm ET close (each tagged with how long before the close it came out), and
+the narrative you wrote on the PREVIOUS sessions. Stories published after the
+close were removed: they cannot explain today's moves. Never attribute today's
+move to an event the article says was announced after the bell or after hours.
 
 Write 2 to 4 short themes (max 30 words each) about what is actually driving the
 sector today -- memory pricing, foundry utilisation, AI accelerator demand,
@@ -1373,7 +1632,7 @@ def generate_soxl_narrative(session: str, soxl: dict | None, rsi: float | None,
     n_articles = 0
     lines.append("\nNEWS:")
     for c in constituents:
-        arts = c.get("news") or []
+        arts = pre_close_news(c)          # see tag_news_timing
         if not arts:
             continue
         lines.append(f'\n### {c["ticker"]} '
@@ -1381,7 +1640,7 @@ def generate_soxl_narrative(session: str, soxl: dict | None, rsi: float | None,
                      f'{c["pct_change"]:+.2f}%)')
         for h in arts:
             n_articles += 1
-            lines.append(f'- HEADLINE: {h["title"]} ({h["publisher"]}, {h["age"]})')
+            lines.append(f'- HEADLINE: {h["title"]} ({h["publisher"]}, {h["timing"]})')
             if h.get("body"):
                 lines.append(f'  TEXT: {h["body"]}')
 
@@ -1650,6 +1909,20 @@ def _metrics_table(groups: list[tuple[str, list[dict]]], *, show_cap: bool,
             f'<tr>{head}</tr>{"".join(body)}</table>')
 
 
+def _news_when_html(h: dict) -> str:
+    """Timing vs the session close; after-close stories are flagged so the
+    reader sees at a glance that they did not drive the day's move."""
+    when = _esc(h.get("timing") or h.get("age") or "")
+    if h.get("after_close"):
+        return f'<b style="color:{RED}">{when}</b>'
+    return when
+
+
+def _news_when_text(h: dict) -> str:
+    when = h.get("timing") or h.get("age") or ""
+    return f"AFTER CLOSE: {when}" if h.get("after_close") else when
+
+
 def _ma_flag(px: float | None, ma: float | None) -> bool | None:
     """True above, False at/below, None when either side is missing."""
     if px is None or ma is None:
@@ -1758,7 +2031,7 @@ def _mover_rows(movers: list[dict], reasons: dict[str, list[str]],
             reason_html = f'<div class="em">{_esc(empty_note(m))}</div>'
         news_html = "".join(
             f'<div class="a"><a href="{_esc(h["link"])}">{_esc(h["title"])}</a>'
-            f'<span class="src"> &middot; {_esc(h["publisher"])} &middot; {_esc(h["age"])}</span></div>'
+            f'<span class="src"> &middot; {_esc(h["publisher"])} &middot; {_news_when_html(h)}</span></div>'
             for h in (m.get("news") or [])[:max_articles]
         )
         cap = m.get("market_cap")
@@ -1776,6 +2049,43 @@ def _mover_rows(movers: list[dict], reasons: dict[str, list[str]],
         )
     return ('<table cellpadding="0" cellspacing="0" border="0">'
             f'{"".join(out)}</table>')
+
+
+def _soxx_map_html(ctx: dict) -> str:
+    """The constituent map. The <img> points at a cid: part attached by
+    mailer.send_html (Gmail strips inline SVG and data: URIs); the archive
+    swaps it for a data: URI, see inline_images_for_archive()."""
+    points = ctx.get("soxx_map_points") or {}
+    if not ctx.get("soxx_map_png") or not points:
+        return ""
+    b = soxx_map.breadth(points)
+    return (f'<div class="lbl" style="margin-top:16px">Constituent map</div>'
+            f'<img src="cid:{SOXX_MAP_CID}" width="640" alt="SOXX constituents: RSI(14) '
+            f'against % below 52-week high" style="display:block;width:100%;'
+            f'max-width:640px;height:auto;border:0">'
+            f'<div class="s2" style="color:{INK};margin-top:4px">'
+            f'{_esc(soxx_map.breadth_line(b))}</div>'
+            f'<div class="fn">x = RSI(14); y = close vs highest daily high of the last 252 '
+            f'sessions. Colour = sessions since the all-time high (full Yahoo history); '
+            f'shape = segment; dot size ~ market cap. Grey trail starts at the position '
+            f'{soxx_map.TRAIL_SESSIONS} sessions ago. Upper-left = near highs with RSI '
+            f'cooling; lower-right = far from highs with RSI recovering.</div>')
+
+
+def inline_images(ctx: dict) -> dict[str, bytes]:
+    """cid -> PNG bytes for every image the close HTML references."""
+    return {SOXX_MAP_CID: ctx["soxx_map_png"]} if ctx.get("soxx_map_png") else {}
+
+
+def inline_images_for_archive(html_body: str, images: dict[str, bytes]) -> str:
+    """Replace cid: references with data: URIs so the archived file (and the
+    Streamlit sidebar preview) shows the images without the email around it."""
+    import base64
+    for cid, png in images.items():
+        html_body = html_body.replace(
+            f'src="cid:{cid}"',
+            f'src="data:image/png;base64,{base64.b64encode(png).decode("ascii")}"')
+    return html_body
 
 
 def render_html(ctx: dict) -> str:
@@ -1835,6 +2145,7 @@ def render_html(ctx: dict) -> str:
                  f'<span style="color:{GREY}">no data</span>')
     p.append(_h2("3. SOXL", f"as of {_esc(rsi_date or eq_asof)}"))
     p.append(f'<div style="margin-bottom:6px">{soxl_line}</div><div>{rsi_html}</div>')
+    p.append(_soxx_map_html(ctx))
     # Numbers first, then the read, then the evidence.
     p.append(f'<div class="lbl" style="margin-top:16px">Constituent movers</div>')
     p.append(_metrics_table(
@@ -2090,7 +2401,7 @@ def render_scan_text(ctx: dict) -> str:
             for i, reason in enumerate(ctx["reasons"].get(r["ticker"]) or [], 1):
                 L.append(f'         {i}. {reason}')
             for h in (r.get("news") or [])[:TEXT_ARTICLES]:
-                L.append(f'         - {h["title"]} ({h["publisher"]}, {h["age"]}) {h["link"]}')
+                L.append(f'         - {h["title"]} ({h["publisher"]}, {_news_when_text(h)}) {h["link"]}')
     L += ["", "Scores read from the tool's own scan; nothing re-scanned for this email.",
           "Informational only -- not investment advice."]
     return "\n".join(L)
@@ -2122,6 +2433,13 @@ def render_text(ctx: dict) -> str:
     L += ["", "3. SOXL", "-" * 46]
     L.append(f'close {_fmt_price(soxl["close"])}  {soxl["pct_change"]:+.2f}%' if soxl else "no data")
     L.append(f'RSI(14) {ctx["soxl_rsi"]:.1f}' if ctx["soxl_rsi"] is not None else "RSI(14) unavailable")
+    _pts = ctx.get("soxx_map_points") or {}
+    if _pts:
+        L += ["", "  Constituent map (RSI(14) / % from 52w high), lowest RSI first:",
+              "  " + soxx_map.breadth_line(soxx_map.breadth(_pts))]
+        rows = [f"{t} {r:.0f}/{d:+.0f}%" for t, r, d in soxx_map.table_rows(_pts)]
+        for i in range(0, len(rows), 6):
+            L.append("  " + "  ".join(rows[i:i + 6]))
     for line in _narrative_text(ctx):
         L.append(line)
 
@@ -2138,7 +2456,7 @@ def render_text(ctx: dict) -> str:
             # fallback almost nobody reads, but it still counts against the
             # message size Gmail clips on.
             for h in (m.get("news") or [])[:TEXT_ARTICLES]:
-                L.append(f'         - {h["title"]} ({h["publisher"]}, {h["age"]})'
+                L.append(f'         - {h["title"]} ({h["publisher"]}, {_news_when_text(h)})'
                          f' {h["link"]}')
 
     for title, rows in ((f"Top {SOXX_MOVERS_N} constituent gainers", ctx["soxx_up"]),
@@ -2317,6 +2635,14 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     soxl = quotes.get("SOXL") or {}
     soxl_rsi, soxl_rsi_date = fetch_soxl_rsi(equity_asof, soxl.get("close"))
 
+    # Constituent map: RSI vs distance from the 52w high, one dot per name.
+    map_meta = {t: {"segment": SOXX_SEGMENTS.get(t, ""),
+                    "market_cap": (soxx_meta.get(t) or {}).get("market_cap")
+                                  or (universe.get(t) or {}).get("market_cap")}
+                for t in holdings}
+    map_points, map_png = build_soxx_map(holdings, map_meta,
+                                         {**soxx_quotes, **quotes}, equity_asof)
+
     # The scan cache carries no prices, so the daily move comes from the quote
     # sweep above -- which is why the scan tickers were added to it.
     for row in scan_rows:
@@ -2354,8 +2680,24 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
         for m in summarised + soxx_rows:          # summarised first: it wins ties
             by_ticker.setdefault(m["ticker"], m)
         news_targets = list(by_ticker.values())
-        attach_news(news_targets, hours=news_hours, limit=max_articles,
+        # The window is "news_hours before the CLOSE", not before now: a
+        # next-morning catch-up run would otherwise lose the evening before
+        # the session and fill up with the following day's stories instead.
+        close_utc = session_close_utc(equity_asof)
+        since_close_h = max(0.0, (datetime.now(ET) - close_utc).total_seconds() / 3600)
+        fetch_hours = news_hours + math.ceil(since_close_h)
+        attach_news(news_targets, hours=fetch_hours,
+                    limit=max_articles + NEWS_EXTRA_ARTICLES,
                     bodies_for={m["ticker"] for m in summarised})
+        n_after = tag_news_timing(news_targets, close_utc)
+        # Drop anything older than news_hours before the close.
+        lo = close_utc.timestamp() - news_hours * 3600
+        for m in news_targets:
+            m["news"] = [h for h in m.get("news") or []
+                         if not h.get("published")
+                         or datetime.fromisoformat(h["published"]).timestamp() >= lo]
+        log(f"  news: {n_after} article(s) published after the "
+            f"{close_utc.astimezone(ET):%H:%M} ET close -- shown, never used as a reason")
         # attach_news mutates the deduped representative; fan the result back
         # out to the other dicts holding the same ticker.
         for m in summarised + soxx_rows:
@@ -2417,6 +2759,7 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
         "soxl_rsi": soxl_rsi, "soxl_rsi_date": soxl_rsi_date,
         "sector_hz": sector_hz,
         "soxx_up": soxx_up, "soxx_down": soxx_down, "narrative": narrative,
+        "soxx_map_points": map_points, "soxx_map_png": map_png,
         "holdings_n": len(holdings), "holdings_asof": holdings_asof(),
         "winners": winners, "losers": losers, "reasons": reasons,
         "scan_top": scan_top, "scan_liquid": scan_liquid,
@@ -2544,6 +2887,8 @@ def main() -> int:
     ap.add_argument("--news-hours", type=int, default=48, help="article lookback window")
     ap.add_argument("--check-holdings", action="store_true",
                     help="audit soxx_holdings.txt and exit")
+    ap.add_argument("--refresh-holdings", action="store_true",
+                    help="update soxx_holdings.txt from iShares and exit")
     ap.add_argument("--articles", type=int, default=6,
                     help="max articles fetched per mover (default 6)")
     ap.add_argument("--no-scan", action="store_true",
@@ -2554,6 +2899,10 @@ def main() -> int:
 
     if args.check_holdings:
         return check_holdings()
+    if args.refresh_holdings:
+        refresh_holdings_file()
+        _flush_log()
+        return 0
 
     # Fail on missing credentials BEFORE spending a minute fetching.
     if args.email:
@@ -2650,6 +2999,10 @@ def main() -> int:
             log(f"scan report: {_r}")
             scan_pending = False
 
+    # Constituents first, so this build uses the current membership. Here
+    # (after every gate) rather than at startup, so the no-op slots stay free.
+    refresh_holdings_file()
+
     ctx = build_report(quotes, equity_asof, alt_asof,
                        news_hours=args.news_hours, skip_news=args.no_news,
                        max_articles=args.articles,
@@ -2662,22 +3015,25 @@ def main() -> int:
             f"retry on the next scheduled run. Use --force to send anyway.")
         return _finish("skipped", session, "incomplete: " + "; ".join(ctx["problems"]))
 
-    def _archive(report: str, html_body: str) -> Path:
+    def _archive(report: str, html_body: str, images: dict | None = None) -> Path:
         """Write the archive, never replacing a richer report with a thinner one
         (a retry that lost its news destroyed a good report once already). The
         filename carries the report, so the two cannot clobber each other."""
         REPORTS_DIR.mkdir(exist_ok=True)
         out = REPORTS_DIR / f"{session}_{report}.html"
-        if out.exists() and out.stat().st_size > len(html_body.encode()) and not args.force:
+        # Sizes are compared WITH the chart inlined, since that is what the
+        # existing file on disk holds too.
+        to_write = inline_images_for_archive(html_body, images) if images else html_body
+        if out.exists() and out.stat().st_size > len(to_write.encode()) and not args.force:
             log(f"keeping existing {out.name} ({out.stat().st_size:,} bytes) -- "
-                f"this run produced less ({len(html_body):,}).")
+                f"this run produced less ({len(to_write):,}).")
         else:
-            out.write_text(html_body, encoding="utf-8")
-            log(f"saved {out}  ({len(html_body):,} bytes, {time.time() - t0:.0f}s)")
+            out.write_text(to_write, encoding="utf-8")
+            log(f"saved {out}  ({len(to_write):,} bytes, {time.time() - t0:.0f}s)")
         return out
 
     def _send(report: str, subject: str, html_body: str, text_body: str,
-              sender_name: str) -> dict:
+              sender_name: str, images: dict | None = None) -> dict:
         """Send one report and mark only that report. A failure here must leave
         the OTHER report's state untouched, which is the whole reason
         sent_sessions.txt is keyed per report."""
@@ -2686,7 +3042,7 @@ def main() -> int:
         try:
             import mailer
             to = mailer.send_html(subject, html_body, text_body,
-                                  sender_name=sender_name)
+                                  sender_name=sender_name, inline_images=images)
             mark_sent(session, report)
             log(f"emailed {report} to {to} (session {session})")
             return {"outcome": "sent", "detail": to, "exit_code": 0}
@@ -2700,9 +3056,10 @@ def main() -> int:
 
     if close_pending:
         html_body, text_body = render_within_budget(ctx)
-        out = _archive("close", html_body)
+        images = inline_images(ctx)
+        out = _archive("close", html_body, images)
         reports["close"] = _send("close", ctx["subject"], html_body, text_body,
-                                 "Market Close")
+                                 "Market Close", images)
         status = max(status, reports["close"]["exit_code"])
 
     if scan_pending:

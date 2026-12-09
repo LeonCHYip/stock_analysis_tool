@@ -1,26 +1,13 @@
-# SOXL index constituents -- used by daily_close.py for the "SOXL constituents"
-# winners/losers table. SOXL is a 3x swap-based fund holding no equities itself,
-# so it is represented by the holdings of the index it tracks.
+# SOXX constituents -- the SOXL section's universe. SOXL is a 3x swap-based
+# fund holding no equities, so the holdings of an ETF on the same index stand in.
 #
-# as-of: 2026-09-23
-# source: https://www.direxion.com/product/daily-semiconductor-bull-bear-3x-etfs?keyword=SOXL
-#         ("All Index Holdings" section)
-#
-# TICKER MAPPING: Direxion lists NXP Semiconductors as "NXP". That is NOT its
-# Yahoo symbol -- on Yahoo, NXP is an unrelated asset-management entity trading
-# near $13, while NXP Semiconductors is NXPI (~$232). The Yahoo symbol is used
-# here. Re-check any newly added name the same way before trusting it.
-#
-# MAINTENANCE: no free automated feed exists. Direxion serves holdings from an
-# authenticated AppSync GraphQL API behind Cloudflare; iShares returns HTML
-# instead of its holdings CSV; stockanalysis.com 403s; yfinance exposes only the
-# top 10. So this file is curated by hand from the source above after each
-# quarterly rebalance. To review it:
-#
-#     uv run python daily_email/daily_close.py --check-holdings
-#
-# Format: comma- and/or newline-separated tickers, '#' starts a comment.
+# AUTO-WRITTEN by daily_close.refresh_holdings_file() from iShares' SOXX
+# holdings CSV; edits here are overwritten on the next change of membership.
+# as-of: 2026-10-27   (date of the iShares file this membership change came from)
+# source: https://www.blackrock.com/varnish-api/blk-one01-product-data/product-data/api/v1/get-fund-document?appType=PRODUCT_PAGE&appSubType=ISHARES&targetSite=us-ishares&locale=en_US&portfolioId=239705&userType=individual&component=holdings
+# symbol fixes applied (BlackRock -> Yahoo): {'NXP': 'NXPI'}
+# order: index weight, largest first
 
-MU, AMD, NVDA, INTC, AVGO, AMAT, KLAC, MRVL, LRCX, TSM,
-TXN, ADI, TER, NXPI, ALAB, MPWR, QCOM, ASML, MCHP, CRDO,
-ON, ENTG, ASX, MTSI, UMC, ARM, STM, NVMI, RMBS, SWKS
+AMD, INTC, NVDA, MU, AVGO, TXN, ADI, MRVL, QCOM, NXPI
+KLAC, AMAT, TSM, LRCX, MPWR, TER, SKHY, MCHP, ALAB, ON
+CRDO, ASML, ENTG, TSEM, MTSI, ASX, CBRS, UMC, ARM, STM

@@ -62,3 +62,62 @@ AUTO_STALE: dict = {"date": None, "attempts": 0, "last": 0.0}
 # Streamlit. The thread itself survives (it holds its own references), which is
 # why a fetch could be hammering Yahoo with nothing in the UI to show it.
 ETF_FETCH: dict[str, dict] = {}
+
+
+# Is an ETF screener fetch in flight? Set/cleared by app.py's _start_etf_fetch
+# around the whole run, read under PROC_SCAN_LOCK.
+#
+# A DEDICATED flag rather than reusing PROC_SCAN: ~10 sites read PROC_SCAN and
+# expect a stock-scan shape ("progress", "pause_event", "stop_event",
+# "analysis_dt", "thread") -- the scan progress pane and the stop-previous-scan
+# handler would both break on an ETF-shaped dict.
+#
+# It exists because the two jobs cannot share Yahoo or DuckDB productively. A
+# full-universe ETF fetch takes ~5.5h, so one started mid-afternoon is still
+# running when _auto_scan_poll fires at 16:30 ET; nothing stopped them
+# overlapping, and both then serialise behind the single YF_DL_LOCK while
+# fighting for the one DuckDB writer -- turning two slow jobs into two much
+# slower ones, with the 17:30 ET newsletter scan gate (SCAN_MIN_TICKERS) the
+# thing that actually fails. Checked by _auto_scan_poll, _auto_stale_retry and
+# _start_etf_fetch, so whichever starts first wins and the other defers.
+ETF_FETCH_RUNNING: bool = False
+
+
+# ── Once-per-process startup ─────────────────────────────────────────────────
+# Each browser session runs app.py on its own thread, so two sessions loading at
+# the same moment (a restart with two tabs open) execute the startup code
+# CONCURRENTLY. A bare "if none exists: create" is then a race both can win:
+# on 2026-10-11 it started two auto-scan schedulers -- the 10-14 auto scan was
+# launched twice (the second stopping the first 3 s in and restarting it) and the
+# stale retry burned attempts 1 and 2 in the same second -- and attached two
+# file handlers, so every scan_debug.log line was written twice. Every such
+# check-then-act goes through STARTUP_LOCK, via the two helpers below.
+STARTUP_LOCK = threading.Lock()
+
+
+def ensure_scan_log_handler(path) -> "logging.Logger":
+    """The "scan" logger with exactly one FileHandler on `path`. Shared by
+    app.py and etf_fetcher.py, whichever is imported first."""
+    import logging
+    import os
+    logger = logging.getLogger("scan")
+    target = os.path.abspath(str(path))
+    with STARTUP_LOCK:
+        if not any(isinstance(h, logging.FileHandler) and h.baseFilename == target
+                   for h in logger.handlers):
+            h = logging.FileHandler(target, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s %(message)s",
+                                             datefmt="%Y-%m-%d %H:%M:%S"))
+            logger.addHandler(h)
+        logger.setLevel(logging.DEBUG)
+    return logger
+
+
+def start_thread_once(name: str, target) -> bool:
+    """Start a daemon thread called `name` unless one is already alive.
+    Returns True if this call started it."""
+    with STARTUP_LOCK:
+        if any(t.name == name and t.is_alive() for t in threading.enumerate()):
+            return False
+        threading.Thread(target=target, daemon=True, name=name).start()
+        return True

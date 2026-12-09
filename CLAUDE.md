@@ -45,7 +45,7 @@ daily_email/    ← Daily market-close newsletter (standalone CLI, not a UI tab)
    ├── daily_close.py     ← Entry point: builds, archives and emails the report
    ├── news_fetcher.py    ← Google News RSS headlines (48h window)
    ├── mailer.py          ← Gmail SMTP sender
-   ├── soxx_holdings.txt  ← Hand-maintained SOXX constituent list
+   ├── soxx_holdings.txt  ← SOXX constituents, auto-refreshed from iShares
    ├── com.leon.dailyclose.plist ← launchd job (weekdays 16:45 ET)
    └── reports/           ← Archived HTML + logs + universe cache (gitignored)
 
@@ -75,6 +75,7 @@ config.py       ← Loads .env; exposes FMP_API_KEY (currently unused)
 | `ai_analyzer.py` | Calls Gemini 2.5 Flash with a structured prompt. Requires `GEMINI_API_KEY` or `GOOGLE_API_KEY` in `.env`. |
 | `column_catalog.py` | Authoritative column reference used to render the "Column Reference" tab in the UI. **Must be kept in sync** whenever columns are added/renamed in `app.py`. |
 | `scoring.py` | Both composite scores. Pure functions, no I/O. (1) The stock 0–100 score over an `analysis_runs` row, shared by `app.py` and the Daily Scan email so the two can never disagree on a number. (2) `compute_trend_score()` — the ETF screener's 0–100 trend score over a `tech_indicators` row, here so `app.py` can score at read time without importing `etf_fetcher`'s yfinance stack. |
+| `status_log.py` | Appends every watchlist Status change to `exports/status_log.jsonl` for `~/Code/trade_journal`. Called from `storage.save_status_for_ticker`; never raises. See *Status-change log* under Known Quirks before changing it. |
 | `market_calendar.py` | NYSE calendar via `pandas_market_calendars`. `et_today()` always returns Eastern-timezone date regardless of user's local clock. |
 | `vpn_switcher.py` | Mullvad CLI wrapper. Used in bulk scan batches to rotate IP between yfinance request groups to reduce rate-limiting. Optional — gracefully skips if `mullvad` not in PATH. |
 | `daily_email/daily_close.py` | Daily post-close email newsletter: index board (incl. gold/crypto), SOXL RSI + constituent movers, and top-10/bottom-10 $10B+ movers with sector, industry, AI reason and 48h news. Fetches **all prices live from yfinance** and opens DuckDB **read-only** for market cap/sector/industry only. Reads shared `config.py` / `market_calendar.py` from the repo root via a `sys.path` append. Scheduled by `daily_email/com.leon.dailyclose.plist`. |
@@ -225,6 +226,13 @@ started with, so changes to the poll need a Streamlit **restart**, not a rerun.
 `get_tickers_with_stale_tech()` excludes ETFs (`asset_type='etf'`, ~5,600 rows from the ETF
 screener) and callers intersect it with `tickers.txt`; before that the banner read ~6,900.
 
+**Startup is concurrent.** Each browser session runs `app.py` on its own thread, so two tabs
+loading at once execute the startup code simultaneously. Any "start once" step must go through
+`scan_state.start_thread_once()` / `ensure_scan_log_handler()`, which hold `STARTUP_LOCK` — a bare
+`if not any(t.name == ...)` or `if not logger.handlers` races. On 2026-10-11 it started two
+auto-scan schedulers (the 10-14 scan launched twice, the stale retry burned two attempts in one
+second) and attached two handlers, doubling every `scan_debug.log` line.
+
 **Restart Streamlit after editing `storage.py` or `scan_state.py`.** On the next rerun Streamlit
 re-imports changed local modules, so the page gets a *new* `storage` (fresh `_global_conn`,
 `_db_lock`) and a *new* `scan_state` (empty `PROC_SCAN`, reset locks) while every background thread
@@ -289,10 +297,29 @@ newsletter therefore caches the $10B+ universe (ticker → market cap/sector/ind
 locked. It never calls `storage._conn()`, which would stall 60 s behind a lock that is never
 released.
 
-`daily_email/soxx_holdings.txt` is **hand-maintained** — every free full-holdings source is blocked (iShares
-serves HTML, stockanalysis.com 403s, yfinance caps at 10 names). Refresh it after each quarterly
-rebalance; the script logs a `DRIFT` warning when SOXX's yfinance top-10 contains a name the file
-lacks.
+`daily_email/soxx_holdings.txt` is **auto-refreshed from iShares** (since Oct 2026).
+`refresh_holdings_file()` runs after the send gates on every real build: one ~6 KB GET to
+`ISHARES_HOLDINGS_URL` (BlackRock's `varnish-api … get-fund-document … component=holdings`,
+portfolioId 239705 = SOXX), which returns plain `text/csv` — unlike the iShares *product page*,
+which serves HTML. **Omit `asOfDate`**: without it the endpoint serves the latest file; a date with no
+file returns an as-of of `"-"`. Equity rows only, ordered by weight, mapped through
+`ISHARES_TO_YAHOO` (NXP → NXPI: Yahoo's "NXP" is an unrelated ~$13 entity). The file is rewritten
+**only when membership changes** (iShares republishes daily; rewriting on a new as-of would churn
+this git-tracked file), and the change is logged as `HOLDINGS: … added … removed …`. Under
+`HOLDINGS_MIN_NAMES` (20) or any download/parse error, the existing file is kept. New names with no
+`SOXX_SEGMENTS` label render as "other" and are logged. `--refresh-holdings` runs it on demand;
+`--check-holdings` still audits. Caveat: SOXX and SOXL track ICE/NYSE semiconductor indices that
+have matched so far; if Direxion's "All Index Holdings" ever diverges, SOXX is what this follows.
+
+**Only pre-close news may explain a move.** `news_fetcher._public()` keeps `published` (ISO UTC); it
+used to drop it, so the prompt carried only a run-relative "2h ago" and Gemini credited MRVL's up
+day to its LITE bid, announced after the close (Oct 2026). `tag_news_timing()` stamps every article
+`after_close` / `timing` ("3h before close") against `session_close_utc()` (handles early closes);
+`generate_reasons()` and the SOXL narrative see **only** `pre_close_news()`, and both prompts say so.
+After-close stories still render, labelled in red. The fetch window is `news_hours` before the
+**close**, not before now, so a next-morning catch-up run is not flooded with the next day's news
+(a 01:18 run saw 203 of 538 articles post-close); `NEWS_EXTRA_ARTICLES` gives headroom so post-close
+stories, which sort first, cannot crowd out the pre-close ones.
 
 **The NYSE calendar and Yahoo's data disagree.** `last_completed_trading_day()` can report a
 session closed hours before Yahoo publishes its bars (2026-09-22: still a day stale at 21:00 ET).
@@ -525,6 +552,63 @@ newsletter never touches ETFs — so `asset_type='etf'` rows are exactly as stal
 the last click, and nothing surfaces that staleness but the tab's own "Latest
 close date only" checkbox.
 
+**What makes the fetch slow, measured (Oct 2026).** A full-universe run was
+5h36m for 5,692 tickers — 346s per 100-ticker batch, 3.46 s/ticker, stable across
+every batch. The split: bulk OHLCV download 0.64 s/ticker (18%), indicator
+computation **0.03 s (1%)**, `save_price_history` full re-upload ~1.1 s (~32%),
+fund profile 2 serial Yahoo calls ~1.6 s (~46%). **Do not optimise the indicator
+math** — it is 32 ms of 2,820 ms. The two big items were both work already done:
+
+* `price_history` was re-uploaded in full, ~1,006 rows per ticker per run, even
+  when no stored bar had changed (a 1,006-row `INSERT OR REPLACE` benchmarks at
+  1.1 s). Now only the new tail is written, gated by
+  `technical_fetcher._price_history_needs_full_reupload` — the same revision
+  check the stock scan uses, which compares the freshly downloaded raw Close at
+  the last stored date against what is stored and demands a full re-upload on
+  any mismatch (a split restates the whole series) or any inconclusive case.
+  Two batched reads per batch (`get_price_history_max_dates`,
+  `get_price_history_close_at`); if either read raises, the code logs it and
+  falls back to full uploads, i.e. exactly the old behaviour.
+* the fund profile was re-fetched for every ticker every run. Expense ratio,
+  category, family, AUM, trailing returns, asset-class splits and holdings move
+  quarterly at most, so `profile_max_age_days` (default 7, UI-settable, 0 =
+  always) skips any `etf_profile` row younger than that. `_SkipProfile` is its
+  own exception class for the same reason as `_Stopped`: a skip must not be
+  counted as a profile failure. **Caveat:** `NAV` and `Avg Volume` are profile
+  columns and therefore go up to a week stale; everything else on the screen is
+  derived from the bars.
+
+Both report what they saved (`profile_skipped`, `history_tail_only`,
+`history_full`, `history_rows`) in the run log, the heartbeat and the UI, so a
+fast run is legible as fast-because-cached rather than fast-because-broken.
+
+**The fetch queue has a liquidity floor** (`ETF_MIN_AUM` $50M / 
+`ETF_MIN_AVG_VOLUME` 50k shares, either one suffices), applied by
+`_etf_liquid_universe` via `storage.get_etf_liquidity_screen` and toggled by the
+tab's "Liquid only" checkbox. `etfs.txt` is the raw NASDAQ directory
+classification — ETFs + ETNs + CEFs + BDCs, ~5,700 names — with a long tail
+trading a few hundred shares a day, for which a trend screen means nothing.
+Three rules keep it safe: a ticker with **no** stored profile row is always
+kept (a new listing must be fetched once before anything can screen it), a row
+whose `aum` and `avg_volume` are both NULL passes (unknown is not a reason to
+drop), and an explicitly typed ticker list is never screened. If the screen
+cannot be read, everything is fetched.
+
+**An ETF fetch and a stock scan must never overlap** —
+`scan_state.ETF_FETCH_RUNNING`, checked by `_auto_scan_poll`, `_auto_stale_retry`
+and `_start_etf_fetch`, so whichever starts first wins. They share the single
+`YF_DL_LOCK` and the single DuckDB writer, so running both turns two slow jobs
+into two much slower ones and what actually breaks is the 17:30 ET newsletter
+scan gate (`SCAN_MIN_TICKERS`). This matters because a full ETF run takes hours:
+one started mid-afternoon is still going when the 16:30 ET auto-scan fires.
+It is a dedicated flag rather than reusing `PROC_SCAN` because ~10 sites read
+`PROC_SCAN` expecting a stock-scan shape (`progress`, `pause_event`,
+`stop_event`, `analysis_dt`, `thread`). `_auto_stale_retry` needs its own copy
+of the check: it is reached from `_auto_scan_poll`'s "already done" branch,
+which returns before the main guard. The flag is cleared in `_run`'s `finally`
+**and** on a failed `th.start()`, or a crashed fetch would block the auto-scan
+until Streamlit restarts.
+
 **`_ETF_FETCH_STATE` must live in `scan_state.py`, not `app.py`.** This was the
 primary reason the ETF progress bar never appeared: as an `app.py` module global
 it was wiped by the very rerun `_start_etf_fetch` triggers (it calls `st.rerun()`
@@ -596,6 +680,38 @@ also has no leverage/inverse or liquidity awareness, so SOXL/TQQQ structurally
 dominate the momentum and RS sub-scores and a near-untradeable micro-ETF ranks
 beside QQQ. `_ETF_FETCH_STATE` lives in `app.py`, not `scan_state.py`, so a
 Streamlit restart orphans a running fetch thread.
+
+
+### Status-change log (read by ~/Code/trade_journal)
+`storage.save_status_for_ticker()` appends one JSON line per Status change to
+`exports/status_log.jsonl` via `status_log.py`. A separate app, `~/Code/trade_journal`
+(Leon's trading journal), reads this file; it never opens this repo's DuckDB.
+
+- **Contract** (the journal depends on it): append-only UTF-8 JSONL; fields `ts` (UTC,
+  ISO 8601 with offset), `ticker`, `status`, `prev_status` (or null), `close` (latest
+  `price_history` close, or null). Add fields freely; don't rename or remove these.
+- **Must never affect the scanner**: the import in `storage.py` is wrapped in try/except,
+  `status_log.context()` only reads (on the caller's already-locked cursor, before the
+  UPDATE), and `status_log.append()` swallows every error. Keep it that way.
+- `exports/` is git-ignored. Deleting the file is safe; the journal treats it as optional.
+- If you add another place that changes Status, route it through
+  `save_status_for_ticker()` so the change is logged.
+
+### Research studies (`study/`)
+Standalone research scripts; read-only with respect to the app (no DuckDB writes). Each study has its own
+README with run order and findings. `study/semi_etf/` is the semiconductor ETF study (parts 1-4: performance,
+leverage decay, regimes, FRED cycle) and `study/semi_etf/turns/` is part 5 (peak/bottom detection, SOXL entry
+policies, unit tests in `turns/tests/`, run `uv run --with pytest pytest turns/tests -q` from `study/semi_etf`).
+Part 5b (`turns/strategies.py`, `turns/strat_run.py`, `turns/strat_report.py` -> `turns/strategies_report.html`)
+backtests Leon's two-step SOXL entry/exit rules (S1/S2) and an entry×exit combination search; it reads
+`turns/out/features*.csv.gz`, so run `turns.run` first. Part 5c (`turns/fed.py` -> `turns/fed_report.html`)
+tests Fed hiking/cutting cycles and the 2-year yield against SOX turns and those signals; `fed.FED_CHANGES`
+is the hand-kept list of every target change since 1994 (append each new FOMC move), checked against
+FRED DFEDTAR/DFEDTARU when `turns.fetch` has pulled them. Part 5d (`turns/scaling.py`) compares scaling in
+(ladders, monthly buys, SOXX/SOXL splits) with waiting for S1/S2 from every past -35/-30/-25% point. Part 5e
+(`turns/volfilters.py`) tests volatility/technical add-ons to S1/S2.
+Data fetches (`fetch.py`, `turns/fetch.py`) need Yahoo/FRED and run on the Mac; outputs (`*.csv`, `*.csv.gz`)
+are gitignored, code + READMEs + HTML reports are committed.
 
 ### tickers.txt
 Large comma-separated file of ~2 500 US tickers used for bulk scan mode. `all_tickers.txt` is a similar list. Neither is actively managed — they are reference lists for the scan queue.

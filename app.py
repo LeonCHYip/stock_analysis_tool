@@ -31,12 +31,10 @@ faulthandler.enable(all_threads=True)
 # across browser reconnects and can be inspected after a crash or disconnect.
 # ─────────────────────────────────────────────────────────────────────────────
 _LOG_PATH = Path(__file__).parent / "scan_debug.log"
-_scan_logger = logging.getLogger("scan")
-if not _scan_logger.handlers:
-    _fh = logging.FileHandler(_LOG_PATH, encoding="utf-8")
-    _fh.setFormatter(logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-    _scan_logger.addHandler(_fh)
-    _scan_logger.setLevel(logging.DEBUG)
+# Via scan_state so the check-and-add is locked: two sessions starting at once
+# used to attach two handlers and double every line (see STARTUP_LOCK).
+import scan_state as _scan_state_boot
+_scan_logger = _scan_state_boot.ensure_scan_log_handler(_LOG_PATH)
 
 
 try:
@@ -855,9 +853,10 @@ except Exception as _init_err:
 # rerun (990+ times), not once per process.
 #
 # Fix: real persistent loop threads (while True: do_work(); sleep(interval)),
-# started once via a threading.enumerate() name-check -- the same guard the
-# heartbeat thread already uses successfully (process-level, unaffected by
-# module namespace resets). A guard swap alone isn't enough since these were
+# started once via scan_state.start_thread_once(), a name-check held under
+# scan_state.STARTUP_LOCK (process-level, unaffected by module namespace
+# resets). The lock matters: a bare enumerate() check raced when two sessions
+# loaded at once and started every loop twice (Oct 2026). A guard swap alone isn't enough since these were
 # one-shot functions that exit after running; only converting them into
 # actual loops stops a fresh one from spawning on the very next rerun.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -948,9 +947,8 @@ for _name, _target_fn in [
     ("earnings-daily",      _earnings_loop),
     ("post-earns-update",   _post_earns_loop),
 ]:
-    if not any(t.name == _name for t in threading.enumerate()):
+    if _scan_state.start_thread_once(_name, _target_fn):
         _slog(f"[startup] LOOP START  name={_name}")
-        threading.Thread(target=_target_fn, daemon=True, name=_name).start()
 
 # Sync stale count into session_state on every rerun so the banner updates
 # once the background stale-check thread finishes.
@@ -1681,6 +1679,31 @@ def load_etf_list() -> list[str]:
     if ETF_FILE.exists():
         return [t.strip() for t in ETF_FILE.read_text().split(",") if t.strip()]
     return []
+
+
+# Liquidity floor for the ETF fetch queue. etfs.txt is the raw NASDAQ directory
+# classification (ETFs + ETNs + CEFs + BDCs, ~5,700 names) and its long tail
+# trades a few hundred shares a day, where a trend screen means nothing. Either
+# threshold alone is enough to keep a fund: a cheap new ETF can be liquid before
+# it is large, and a large one can be thinly traded.
+ETF_MIN_AUM        = 50e6     # $50M assets under management
+ETF_MIN_AVG_VOLUME = 50e3     # 50k average daily shares
+
+
+def _etf_liquid_universe(tickers: list[str]) -> tuple[list[str], int]:
+    """Filter `tickers` to the liquid ones, returning (kept, n_dropped).
+
+    A ticker with NO stored profile row is KEPT -- a newly listed fund has to be
+    fetched once before there is anything to screen it on. Falls back to the
+    full list if the screen can't be read, because fetching too much is a
+    slow day and fetching too little is a silently incomplete screen."""
+    try:
+        screen = storage.get_etf_liquidity_screen(ETF_MIN_AUM, ETF_MIN_AVG_VOLUME)
+    except Exception as e:
+        _slog(f"[etf] liquidity screen unavailable ({e}) — fetching all.")
+        return tickers, 0
+    kept = [t for t in tickers if screen.get(t, True)]
+    return kept, len(tickers) - len(kept)
 
 
 def _build_etf_record(ticker: str, tech: dict, prof: dict,
@@ -4964,6 +4987,15 @@ def _auto_scan_poll() -> None:
     with _scan_state.PROC_SCAN_LOCK:
         if _scan_state.PROC_SCAN is not None:
             return                                # a scan (scheduled or manual) is already running -- never overlap
+        if _scan_state.ETF_FETCH_RUNNING:
+            # An ETF fetch holds the same YF_DL_LOCK and the same single DuckDB
+            # writer. A full-universe ETF run takes hours, so one started in the
+            # afternoon is still going at 16:30 ET; overlapping turns both into
+            # a crawl and the 17:30 newsletter scan gate is what fails. The poll
+            # runs every 5 min and is idempotent, so deferring costs nothing --
+            # it resumes the moment the fetch ends.
+            _slog("[auto-scan] DEFER  ETF fetch in progress")
+            return
 
     from market_calendar import now_et, get_trading_days
     _now = now_et()
@@ -5015,6 +5047,10 @@ def _auto_stale_retry(universe: set[str]) -> None:
     stale batches on 10-01 all ran after rotating to non-US exits.
     """
     from market_calendar import last_completed_trading_day, get_trading_days
+    with _scan_state.PROC_SCAN_LOCK:
+        if _scan_state.ETF_FETCH_RUNNING:
+            return      # same reason as _auto_scan_poll; reached via its
+                        # "already done" branch, which returns before that guard
     target = last_completed_trading_day()
     if not target:
         return
@@ -5052,9 +5088,8 @@ def _auto_scan_loop() -> None:
             _slog(f"[auto-scan] poll failed: {traceback.format_exc()}")
 
 
-if not any(t.name == "auto-scan-scheduler" for t in threading.enumerate()):
+if _scan_state.start_thread_once("auto-scan-scheduler", _auto_scan_loop):
     _slog("[auto-scan] SCHEDULER START")
-    threading.Thread(target=_auto_scan_loop, daemon=True, name="auto-scan-scheduler").start()
 
 
 if run_btn:
@@ -5789,8 +5824,20 @@ def _add_scan_tab() -> None:
 _ETF_FETCH_STATE = _scan_state.ETF_FETCH
 
 
-def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
+def _start_etf_fetch(tab_id: str, tickers: list[str],
+                     profile_max_age_days: int = 7) -> str | None:
+    """Start a background ETF fetch. Returns None on success, or a reason string
+    if it was refused (a stock scan is already running -- see
+    scan_state.ETF_FETCH_RUNNING for why the two must not overlap)."""
     import etf_fetcher
+    with _scan_state.PROC_SCAN_LOCK:
+        if _scan_state.PROC_SCAN is not None:
+            return ("A stock scan is running. Both jobs serialise behind the "
+                    "same Yahoo lock and the single DuckDB writer, so running "
+                    "them together makes both much slower — wait for the scan.")
+        if _scan_state.ETF_FETCH_RUNNING:
+            return "An ETF fetch is already running."
+        _scan_state.ETF_FETCH_RUNNING = True
     stop = threading.Event()
     log_lines: list[str] = []
 
@@ -5814,13 +5861,20 @@ def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
     def _run() -> None:
         try:
             res = etf_fetcher.fetch_and_store_etfs(
-                tickers, log=_log, stop_event=stop, progress=_progress)
+                tickers, log=_log, stop_event=stop, progress=_progress,
+                profile_max_age_days=profile_max_age_days)
             _ETF_FETCH_STATE[tab_id]["result"] = res
         except Exception as e:                       # never let the thread die silently
             _ETF_FETCH_STATE[tab_id]["result"] = {"error": str(e)}
             _log(f"ERROR: {e}")
             _log(traceback.format_exc())
             _slog(f"[etf] fetch thread died: {traceback.format_exc()}")
+        finally:
+            # Must clear on EVERY exit path, or a crashed fetch blocks the
+            # 16:30 auto-scan until Streamlit restarts.
+            with _scan_state.PROC_SCAN_LOCK:
+                _scan_state.ETF_FETCH_RUNNING = False
+            _slog("[etf] FETCH END")
 
     th = threading.Thread(target=_run, name=f"etf-fetch-{tab_id}", daemon=True)
     _ETF_FETCH_STATE[tab_id] = {"thread": th, "stop": stop, "log": log_lines,
@@ -5830,7 +5884,16 @@ def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
                                 "ticker": "", "elapsed": 0.0, "eta": 0.0,
                                 "started": time.time()}
     _slog(f"[etf] FETCH START {len(tickers)} tickers (tab {tab_id})")
-    th.start()
+    try:
+        th.start()
+    except Exception as e:
+        # _run's finally only runs if the thread actually started, so clear the
+        # flag here or a failed start blocks the auto-scan until a restart.
+        with _scan_state.PROC_SCAN_LOCK:
+            _scan_state.ETF_FETCH_RUNNING = False
+        _slog(f"[etf] FETCH START FAILED: {e}")
+        return f"Could not start the fetch thread: {e}"
+    return None
 
 
 def _etf_render_error_groups(errors: dict[str, str], limit: int = 8) -> None:
@@ -5904,11 +5967,15 @@ def _render_etf_fetch_progress(tab_id: str) -> None:
             if done and eta:
                 head += f" · ~{_etf_fmt_secs(eta)} left"
             st.progress(frac, text=head)
-            m1, m2, m3, m4 = st.columns(4)
+            m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric("Stored", f"{ok:,}")
             m2.metric("Failed", f"{failed:,}")
             m3.metric("No profile", f"{pf:,}")
-            m4.metric("Current", state.get("ticker") or "—")
+            # Makes a fast run legible as fast-because-cached rather than
+            # fast-because-it-skipped-everything-silently.
+            m4.metric("Cached", f"{state.get('profile_skipped', 0):,}",
+                      help="Fund profiles already fresh, so not re-fetched")
+            m5.metric("Current", state.get("ticker") or "—")
             if done == 0:
                 st.caption("Downloading the SPY benchmark and the first batch of "
                            "100 — the bar stays at 0 until the first batch lands.")
@@ -5924,6 +5991,13 @@ def _render_etf_fetch_progress(tab_id: str) -> None:
             st.success(f"Done: {r.get('ok', 0):,} stored, {r.get('failed', 0):,} failed"
                        + (f", {_pf:,} without a fund profile" if _pf else "")
                        + f" · {_etf_fmt_secs(time.time() - state.get('started', time.time()))} total")
+            _skipped, _tail = r.get("profile_skipped", 0), r.get("history_tail_only", 0)
+            if _skipped or _tail:
+                st.caption(
+                    f"Reused: **{_skipped:,}** fund profiles already fresh · "
+                    f"**{_tail:,}** price histories written as tail-only "
+                    f"(vs {r.get('history_full', 0):,} full) · "
+                    f"{r.get('history_rows', 0):,} price rows written")
             if r.get("errors"):
                 with st.expander(f"{len(r['errors'])} failed"):
                     _etf_render_error_groups(r["errors"])
@@ -5970,17 +6044,51 @@ def render_etf_tab(tab_id: str) -> None:
             f"etfs.txt universe ({len(_etf_universe)} ETFs)",
             key=f"etf_fetch_tickers_{tab_id}", placeholder="QQQ, SOXL, VOO, ARKK",
         )
+        oc1, oc2 = st.columns(2)
+        with oc1:
+            _liquid_only = st.checkbox(
+                "Liquid only", value=True, key=f"etf_liquid_only_{tab_id}",
+                help=f"Skip funds whose last fetch showed under "
+                     f"${ETF_MIN_AUM/1e6:.0f}M AUM *and* under "
+                     f"{ETF_MIN_AVG_VOLUME/1e3:.0f}k average daily shares. "
+                     "Funds with no stored profile yet are always fetched, so "
+                     "new listings still get picked up. Untick for a full pass.",
+            )
+        with oc2:
+            _prof_age = st.number_input(
+                "Refetch fund profile after (days)", min_value=0, max_value=365,
+                value=7, step=1, key=f"etf_prof_age_{tab_id}",
+                help="Expense ratio, category, AUM, holdings and sector weights "
+                     "change quarterly at most; re-pulling them costs 2 Yahoo "
+                     "calls per ticker (~46% of a full run). 0 = always refetch.",
+            )
         fc1, fc2, fc3 = st.columns([1, 1, 3])
         with fc1:
             if st.button("Fetch", key=f"etf_fetch_btn_{tab_id}", disabled=running,
                          type="primary"):
                 _tks = [t.strip().upper() for t in
                         (_tk_raw or "").replace(",", " ").split() if t.strip()]
+                _explicit = bool(_tks)
                 if not _tks:
                     _tks = _etf_universe
+                # An explicit ticker list is never screened out -- if you typed
+                # it, you want it.
+                _dropped = 0
+                if _liquid_only and not _explicit:
+                    _tks, _dropped = _etf_liquid_universe(_tks)
                 if _tks:
-                    _start_etf_fetch(tab_id, _tks)
-                    st.rerun()
+                    _refused = _start_etf_fetch(tab_id, _tks,
+                                                profile_max_age_days=int(_prof_age))
+                    if _refused:
+                        st.warning(_refused)
+                    else:
+                        if _dropped:
+                            _slog(f"[etf] liquidity screen dropped {_dropped} "
+                                  f"illiquid tickers, fetching {len(_tks)}")
+                        st.rerun()
+                elif _dropped:
+                    st.warning(f"The liquidity screen dropped all "
+                               f"{_dropped} tickers. Untick 'Liquid only'.")
                 else:
                     st.warning("No tickers to fetch (etfs.txt is empty).")
         with fc2:

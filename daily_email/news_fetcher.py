@@ -457,7 +457,18 @@ def gather_with_bodies(ticker: str, name: str | None, hours: int = 48,
 # the parent keeps every line that made it out and retries only the rest.
 
 def _public(arts: list[dict]) -> list[dict]:
-    return [{k: v for k, v in a.items() if k != "published"} for a in arts]
+    """JSON-safe copy. `published` is KEPT, as an ISO-8601 UTC string: it used
+    to be dropped here, leaving the parent only a run-relative "2h ago", so
+    nothing downstream could tell a pre-close story from a post-close one and
+    Gemini attributed MRVL's up day to acquisition news published after the
+    close (Oct 2026)."""
+    out = []
+    for a in arts:
+        b = dict(a)
+        p = b.get("published")
+        b["published"] = p.astimezone(timezone.utc).isoformat() if p else None
+        out.append(b)
+    return out
 
 
 def _cli_main() -> int:

@@ -12,6 +12,16 @@ For each ETF ticker this:
      fundamentals (expense ratio, AUM, category, yield, trailing returns,
      asset-class splits, sector weights, top holdings) in etf_profile.
 
+Two things are deliberately NOT redone every run, because measuring a 5h36m
+full-universe run (5,692 tickers, 3.46 s/ticker) attributed ~78% of it to work
+that had already been done:
+  * price_history was re-uploaded in full -- ~1,006 rows per ticker, ~1.1s of
+    DuckDB upsert -- even when not a single stored bar had changed. Now only the
+    new tail is written, gated by technical_fetcher's revision check.
+  * the fund profile was re-fetched per ticker (2 serial Yahoo calls, ~1.6s).
+    Now skipped while the stored row is younger than _PROFILE_MAX_AGE_DAYS.
+Indicator computation is NOT a target: it benchmarks at 32 ms per ticker, 1%.
+
 ETF *technicals* share the tech_indicators table with stocks (an ETF is just
 another ticker); ETF *fundamentals* live in the separate etf_profile table
 because they share nothing with stock EPS/revenue/PE fundamentals.
@@ -27,7 +37,7 @@ import logging
 import threading
 import time
 import traceback
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -40,6 +50,7 @@ from market_calendar import (
 )
 from technical_fetcher import (
     _compute_all_indicators, compute_benchmark_rs, _safe, _extract_price_rows,
+    _price_history_needs_full_reupload,
 )
 # The trend score lives in scoring.py (pure, no I/O) so app.py can compute it at
 # READ time without importing this module and its yfinance/fetch stack. Re-
@@ -55,13 +66,10 @@ __all__ = ["compute_trend_score", "fetch_and_store_etfs"]
 # read when something went wrong overnight. app.py configures the handler when
 # running under Streamlit; the guard below covers `python etf_fetcher.py`.
 _LOG_PATH = Path(__file__).parent / "scan_debug.log"
-_logger = logging.getLogger("scan")
-if not _logger.handlers:
-    _h = logging.FileHandler(_LOG_PATH, encoding="utf-8")
-    _h.setFormatter(logging.Formatter("%(asctime)s %(message)s",
-                                      datefmt="%Y-%m-%d %H:%M:%S"))
-    _logger.addHandler(_h)
-    _logger.setLevel(logging.DEBUG)
+# scan_state owns the locked check-and-add, so this and app.py can never both
+# attach a handler (that doubled every line of scan_debug.log in Oct 2026).
+import scan_state as _scan_state
+_logger = _scan_state.ensure_scan_log_handler(_LOG_PATH)
 
 
 def _fmt_secs(secs: float) -> str:
@@ -80,6 +88,11 @@ _BATCH_SIZE = 100
 # shows nothing between batch lines and a stalled run looks identical to a slow
 # one.
 _LOG_EVERY = 25
+# Fund fundamentals (expense ratio, category, family, AUM, trailing returns,
+# asset-class splits, sector weights, holdings) move quarterly at most, but were
+# re-fetched for every ticker on every run: 2 serial Yahoo calls each, ~46% of a
+# measured 5h36m full-universe run. Skip any profile younger than this.
+_PROFILE_MAX_AGE_DAYS = 7
 # Profile fetches hit Yahoo once or twice per ticker and get rate-limited well
 # before a 5,600-name universe is done. Same ladder as fundamental_fetcher.
 _RETRY_DELAYS = [5, 10, 20]
@@ -94,6 +107,23 @@ _HISTORY_DAYS = 4 * 365 + 15
 
 class _EmptyInfo(ValueError):
     """Yahoo answered with no fund data at all."""
+
+
+class _SkipProfile(Exception):
+    """The stored fund profile is young enough to keep. Its own class for the
+    same reason as _Stopped: it must not be counted as a profile failure."""
+
+
+def _profile_is_fresh(fetch_date: "str | None", today, max_age_days: int) -> bool:
+    """True if a stored profile dated `fetch_date` is younger than
+    `max_age_days`. Unparseable or missing dates are NOT fresh, so a bad value
+    costs one refetch rather than silently pinning stale fund data forever."""
+    if max_age_days <= 0 or not fetch_date:
+        return False
+    try:
+        return (today - date.fromisoformat(str(fetch_date)[:10])).days < max_age_days
+    except Exception:
+        return False
 
 
 class _Stopped(Exception):
@@ -267,7 +297,8 @@ def _download_batch(tickers: list[str], start: str, end: str, log) -> pd.DataFra
 
 def fetch_and_store_etfs(tickers: list[str], log=print,
                          stop_event: "threading.Event | None" = None,
-                         progress=None) -> dict:
+                         progress=None,
+                         profile_max_age_days: int = _PROFILE_MAX_AGE_DAYS) -> dict:
     """Fetch, compute and store the screener dataset for `tickers`.
 
     `progress`, if given, is called as ``progress(done, total, info)`` after
@@ -287,7 +318,11 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
     closes its thread-local curl handle on exit (see yf_session)."""
     tickers = [t.strip().upper() for t in tickers if t and t.strip()]
     results = {"ok": 0, "failed": 0, "errors": {},
-               "profile_failed": 0, "profile_errors": {}}
+               "profile_failed": 0, "profile_errors": {},
+               # Work skipped because it was already done -- reported so a fast
+               # run is visibly fast-because-cached, not fast-because-broken.
+               "profile_skipped": 0, "history_tail_only": 0,
+               "history_full": 0, "history_rows": 0}
 
     def _emit(msg: str) -> None:
         """Send one line to the caller's log AND to scan_debug.log."""
@@ -317,12 +352,16 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                 f"  [etf] progress {done}/{total} · {results['ok']} ok · "
                 f"{results['failed']} failed · "
                 f"{results['profile_failed']} no-profile · "
+                f"{results['profile_skipped']} prof-cached · "
+                f"{results['history_tail_only']} tail-only · "
                 f"{_fmt_secs(elapsed)} elapsed · ~{_fmt_secs(eta)} left")
         if progress is not None:
             try:
                 progress(done, total, {
                     "ok": results["ok"], "failed": results["failed"],
                     "profile_failed": results["profile_failed"],
+                    "profile_skipped": results["profile_skipped"],
+                    "history_tail_only": results["history_tail_only"],
                     "ticker": ticker, "elapsed": elapsed, "eta": eta,
                 })
             except Exception:
@@ -384,6 +423,27 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
             _emit(f"  [etf] batch {batch_no} downloaded in "
                   f"{_fmt_secs(time.monotonic() - _b0)} — computing + storing…")
 
+            # Two batched reads per batch (not per ticker) that decide how much
+            # work each ticker actually needs.
+            try:
+                _max_dates = storage.get_price_history_max_dates(batch)
+                _stored_closes = storage.get_price_history_close_at(
+                    [(t, d) for t, d in _max_dates.items() if d])
+            except Exception as e:
+                # Lose the optimisation, not the batch: empty anchors mean
+                # _price_history_needs_full_reupload returns True for everyone,
+                # i.e. exactly the old full-upload behaviour.
+                _emit(f"  [etf] batch {batch_no}: history anchor read failed "
+                      f"({e}) — falling back to full uploads.")
+                _max_dates, _stored_closes = {}, {}
+            try:
+                _prof_dates = (storage.get_etf_profile_max_dates(batch)
+                               if profile_max_age_days > 0 else {})
+            except Exception as e:
+                _emit(f"  [etf] batch {batch_no}: profile age read failed "
+                      f"({e}) — refetching all profiles in this batch.")
+                _prof_dates = {}
+
             is_multi = isinstance(raw.columns, pd.MultiIndex)
             for ticker in batch:
                 if stop_event is not None and stop_event.is_set():
@@ -413,10 +473,30 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                         ticker, as_of, fields, row_is_final, asset_type="etf")
 
                     # Raw OHLCV → price_history (powers custom-period returns in
-                    # the ETF screen, same as the stock screener). Full re-upload
-                    # each fetch; INSERT OR REPLACE keeps it idempotent.
+                    # the ETF screen, same as the stock screener). Only the NEW
+                    # tail is written when the stored series is confirmed
+                    # unrevised: this used to re-upload all ~1,006 rows every
+                    # run, which benchmarks at ~1.1s of DuckDB upsert per ticker
+                    # (~32% of the whole run) to rewrite identical values.
+                    # _price_history_needs_full_reupload (shared with
+                    # technical_fetcher) compares the freshly downloaded raw
+                    # Close at the last stored date against what is stored; a
+                    # mismatch means the series was restated (a split restates
+                    # ALL of it, not just recent rows) and every inconclusive
+                    # case also returns True, so the fallback is the old
+                    # slow-but-correct full upload.
                     try:
-                        storage.save_price_history(ticker, _extract_price_rows(df))
+                        _rows = _extract_price_rows(df)
+                        _last = _max_dates.get(ticker)
+                        if _price_history_needs_full_reupload(
+                                _last, _stored_closes.get((ticker, _last)), df):
+                            results["history_full"] += 1
+                        else:
+                            _rows = [r for r in _rows if r[0] > _last]
+                            results["history_tail_only"] += 1
+                        if _rows:
+                            results["history_rows"] += len(_rows)
+                            storage.save_price_history(ticker, _rows)
                     except Exception as e:
                         _emit(f"  [etf] {ticker}: price_history save failed: {e}")
 
@@ -427,8 +507,14 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
                     try:
                         if stop_event is not None and stop_event.is_set():
                             raise _Stopped()        # not a failure
+                        if _profile_is_fresh(_prof_dates.get(ticker),
+                                             today_et, profile_max_age_days):
+                            results["profile_skipped"] += 1
+                            raise _SkipProfile()
                         prof = _extract_profile(ticker, stop_event)
                         storage.save_etf_profile(ticker, today_str, prof)
+                    except _SkipProfile:
+                        pass            # fresh enough; counted above
                     except _Stopped:
                         _emit(f"  [etf] {ticker}: profile skipped (stopped).")
                     except Exception as e:
@@ -455,6 +541,11 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
               + (f", {results['profile_failed']} without a fund profile"
                  if results["profile_failed"] else "")
               + f" · {_fmt_secs(time.monotonic() - t0)} total")
+        _emit(f"  [etf] saved work: {results['profile_skipped']} profiles already "
+              f"fresh (<{profile_max_age_days}d), "
+              f"{results['history_tail_only']} price histories tail-only vs "
+              f"{results['history_full']} full, "
+              f"{results['history_rows']:,} price rows written")
         return results
     except Exception:
         # The caller logs the exception too, but only after the thread unwinds;
