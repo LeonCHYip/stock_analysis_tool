@@ -9,8 +9,9 @@ SMTP.  Four sections:
                          XLE, plus gold and crypto in their own block.
   2. Sector ETFs      -- the 11 SPDR sector funds: daily move, 5d/3m/1y price
                          and volume, and where price sits against MA20/50/200.
-  3. SOXL             -- RSI(14), daily move, and the top-5/bottom-5 movers
-                         among its semiconductor constituents.
+  3. SOXL             -- RSI(14), daily move, a constituent map (RSI vs
+                         distance from 52w high, see soxx_map.py) and the
+                         top-5/bottom-5 movers among its constituents.
   4. Large-cap movers -- top-10 winners and losers among $10B+ stocks
                          (ex-ETFs), with sector, industry, a one-line reason
                          and news headlines from the last 48 hours.
@@ -65,6 +66,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import config
 import market_calendar as mc
 import news_fetcher
+import soxx_map
 # The repo's shared curl_cffi session. yfinance 1.x otherwise builds a new
 # session per download and destroys the previous one, whose native handle
 # aborts the process on GC (see yf_session.py) -- the same SIGABRT that killed
@@ -286,7 +288,8 @@ def load_soxx_meta(con, tickers: list[str]) -> dict[str, dict]:
                    COALESCE(TRY(json_extract_string(f.raw_info_json, '$.longName')),
                             TRY(json_extract_string(f.raw_info_json, '$.shortName'))) AS name,
                    TRY(json_extract_string(f.raw_info_json, '$.sector'))    AS sector,
-                   TRY(json_extract_string(f.raw_info_json, '$.industry'))  AS industry
+                   TRY(json_extract_string(f.raw_info_json, '$.industry'))  AS industry,
+                   f.market_cap
             FROM fundamentals f
             JOIN latest l ON f.ticker = l.ticker AND f.fetch_date = l.fd
         """, [tickers]).fetchall()
@@ -294,7 +297,10 @@ def load_soxx_meta(con, tickers: list[str]) -> dict[str, dict]:
         log(f"WARN: SOXX metadata query failed ({type(exc).__name__}: {exc}).")
         return _read_soxx_meta_cache()
 
-    meta = {r[0]: {"name": r[1] or "", "sector": r[2] or "", "industry": r[3] or ""}
+    # market_cap sizes the dots on the constituent map (no market-cap screen
+    # here, so sub-$10B names get a real size too).
+    meta = {r[0]: {"name": r[1] or "", "sector": r[2] or "", "industry": r[3] or "",
+                   "market_cap": _safe(r[4])}
             for r in rows}
     missing = [t for t in tickers if t not in meta]
     if missing:
@@ -888,6 +894,83 @@ def fetch_soxl_rsi(session: str | None = None,
         return None, None
 
 
+SOXX_MAP_CID = "soxx_map"
+
+
+def fetch_soxx_map(tickers: list[str], latest: dict[str, dict] | None = None,
+                   session: str | None = None) -> dict[str, dict]:
+    """RSI / distance-from-high points for the constituent map (soxx_map.py).
+
+    period="max": the colour encodes sessions since the ALL-TIME high, which
+    needs the full history. Unadjusted (auto_adjust=False) so the highs are
+    the prices actually printed -- Yahoo's Close/High are split-adjusted
+    either way. As in fetch_soxl_rsi(), the quote close is appended when the
+    history has not published `session` yet; its High is taken as that close.
+    """
+    if not tickers:
+        return {}
+    uniq = sorted(set(tickers))
+    try:
+        with YF_DL_LOCK:
+            df = yf.download(uniq, period="max", group_by="ticker", progress=False,
+                             auto_adjust=False, threads=False, session=YF_SESSION)
+    except Exception as exc:
+        log(f"WARN: constituent map download failed ({type(exc).__name__}: {exc}).")
+        return {}
+
+    multi = isinstance(df.columns, pd.MultiIndex)
+    closes, highs = {}, {}
+    for t in uniq:
+        try:
+            sub = df[t] if multi else df
+        except (KeyError, TypeError):
+            continue
+        if sub is None or getattr(sub, "empty", True) or "Close" not in sub.columns:
+            continue
+        sub = sub[["Close", "High"]].dropna(subset=["Close"])
+        if not len(sub):
+            continue
+        q = (latest or {}).get(t) or {}
+        qc = _safe(q.get("close"))
+        if session and q.get("bar_date") == session and qc:
+            last = sub.index[-1].date().isoformat()
+            if last < session:
+                sub = pd.concat([sub, pd.DataFrame({"Close": [qc], "High": [qc]},
+                                                   index=[pd.Timestamp(session)])])
+            elif last == session:
+                sub = sub.copy()
+                sub.iloc[-1, sub.columns.get_loc("Close")] = qc
+                sub.iloc[-1, sub.columns.get_loc("High")] = max(qc, sub["High"].iloc[-1])
+        # Never let the map describe a day past the one being reported.
+        if session:
+            sub = sub[sub.index <= pd.Timestamp(session)]
+        closes[t], highs[t] = sub["Close"], sub["High"]
+    if not closes:
+        return {}
+    points = soxx_map.compute_points(pd.DataFrame(closes), pd.DataFrame(highs))
+    dropped = [t for t in uniq if t not in points]
+    if dropped:
+        log(f"  constituent map: no usable history for {', '.join(dropped)}")
+    return points
+
+
+def build_soxx_map(holdings: list[str], meta: dict[str, dict], latest: dict[str, dict],
+                   session: str) -> tuple[dict[str, dict], bytes | None]:
+    """Points + PNG for the constituent map. Never raises: a missing chart
+    must not cost the rest of the newsletter."""
+    points = fetch_soxx_map(list(holdings) + [soxx_map.INDEX_TICKER], latest, session)
+    if len(points) < 5:
+        log(f"WARN: constituent map skipped ({len(points)} usable names).")
+        return points, None
+    try:
+        png = soxx_map.render_png(points, meta, session)
+        log(f"  constituent map: {len(points)} points, {len(png) / 1024:.0f} KB PNG")
+        return points, png
+    except Exception as exc:
+        log(f"WARN: constituent map render failed ({type(exc).__name__}: {exc}).")
+        return points, None
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Multi-horizon returns (5d / 3m / 1y, price and volume)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1131,12 +1214,17 @@ Stocks:
 # Tried in order; the first that answers wins. Newer keys cannot access
 # gemini-2.5-flash at all ("no longer available to new users"), and individual
 # models return transient 503s, so an unattended nightly job needs a fallback.
-REASON_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest"]
+# Flash-Lite goes last: it is served from separate capacity and often still
+# answers when every Flash model is "high demand" (2026-12-06: 12 minutes of
+# 503/504 on all three Flash models). A name a key cannot use returns a 4xx
+# and is dropped after one try, so an extra entry costs nothing.
+REASON_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest",
+                 "gemini-flash-lite-latest"]
 # Gemini 503s ("high demand") are frequent and can persist for minutes. A fixed
 # 3-attempts-per-model budget burned out in 90 s during a real run and lost the
 # reasons, so retries are bounded by a total deadline with growing backoff
 # instead -- the job is unattended and can afford to wait.
-REASON_DEADLINE_S = 360
+REASON_DEADLINE_S = 600              # was 360; outages often clear within ~10 min
 GEMINI_TIMEOUT_MS = 120_000          # per call; a normal reasons call takes ~15-30 s
 REASON_BACKOFFS = [5, 15, 30, 60, 60]
 
@@ -1180,8 +1268,13 @@ def _gemini_json(prompt: str, *, label: str, model: str | None = None,
                 last_exc = exc
                 # Timeouts are transient too: 2026-10-02 a ReadTimeout (the Mac
                 # slept mid-call) was read as "rejected" and dropped the model.
-                transient = (any(c in str(exc) for c in ("503", "429", "UNAVAILABLE",
-                                                         "timed out"))
+                # 500/504/DEADLINE_EXCEEDED are capacity errors too. Before
+                # 2026-12 a 504 counted as a rejection and dropped the model for
+                # the rest of the run, so one bad minute emptied the whole list.
+                transient = (any(c in str(exc) for c in (
+                                 "503", "429", "500", "504", "UNAVAILABLE",
+                                 "DEADLINE_EXCEEDED", "INTERNAL", "overloaded",
+                                 "timed out"))
                              or "Timeout" in type(exc).__name__
                              or "Connect" in type(exc).__name__)
                 if not transient:
@@ -1769,6 +1862,43 @@ def _mover_rows(movers: list[dict], reasons: dict[str, list[str]],
             f'{"".join(out)}</table>')
 
 
+def _soxx_map_html(ctx: dict) -> str:
+    """The constituent map. The <img> points at a cid: part attached by
+    mailer.send_html (Gmail strips inline SVG and data: URIs); the archive
+    swaps it for a data: URI, see inline_images_for_archive()."""
+    points = ctx.get("soxx_map_points") or {}
+    if not ctx.get("soxx_map_png") or not points:
+        return ""
+    b = soxx_map.breadth(points)
+    return (f'<div class="lbl" style="margin-top:16px">Constituent map</div>'
+            f'<img src="cid:{SOXX_MAP_CID}" width="640" alt="SOXX constituents: RSI(14) '
+            f'against % below 52-week high" style="display:block;width:100%;'
+            f'max-width:640px;height:auto;border:0">'
+            f'<div class="s2" style="color:{INK};margin-top:4px">'
+            f'{_esc(soxx_map.breadth_line(b))}</div>'
+            f'<div class="fn">x = RSI(14); y = close vs highest daily high of the last 252 '
+            f'sessions. Colour = sessions since the all-time high (full Yahoo history); '
+            f'shape = segment; dot size ~ market cap. Grey trail starts at the position '
+            f'{soxx_map.TRAIL_SESSIONS} sessions ago. Upper-left = near highs with RSI '
+            f'cooling; lower-right = far from highs with RSI recovering.</div>')
+
+
+def inline_images(ctx: dict) -> dict[str, bytes]:
+    """cid -> PNG bytes for every image the close HTML references."""
+    return {SOXX_MAP_CID: ctx["soxx_map_png"]} if ctx.get("soxx_map_png") else {}
+
+
+def inline_images_for_archive(html_body: str, images: dict[str, bytes]) -> str:
+    """Replace cid: references with data: URIs so the archived file (and the
+    Streamlit sidebar preview) shows the images without the email around it."""
+    import base64
+    for cid, png in images.items():
+        html_body = html_body.replace(
+            f'src="cid:{cid}"',
+            f'src="data:image/png;base64,{base64.b64encode(png).decode("ascii")}"')
+    return html_body
+
+
 def render_html(ctx: dict) -> str:
     eq_asof = ctx["equity_asof"]
     n_art = ctx.get("render_articles", 6)
@@ -1826,6 +1956,7 @@ def render_html(ctx: dict) -> str:
                  f'<span style="color:{GREY}">no data</span>')
     p.append(_h2("3. SOXL", f"as of {_esc(rsi_date or eq_asof)}"))
     p.append(f'<div style="margin-bottom:6px">{soxl_line}</div><div>{rsi_html}</div>')
+    p.append(_soxx_map_html(ctx))
     # Numbers first, then the read, then the evidence.
     p.append(f'<div class="lbl" style="margin-top:16px">Constituent movers</div>')
     p.append(_metrics_table(
@@ -2111,6 +2242,13 @@ def render_text(ctx: dict) -> str:
     L += ["", "3. SOXL", "-" * 46]
     L.append(f'close {_fmt_price(soxl["close"])}  {soxl["pct_change"]:+.2f}%' if soxl else "no data")
     L.append(f'RSI(14) {ctx["soxl_rsi"]:.1f}' if ctx["soxl_rsi"] is not None else "RSI(14) unavailable")
+    _pts = ctx.get("soxx_map_points") or {}
+    if _pts:
+        L += ["", "  Constituent map (RSI(14) / % from 52w high), lowest RSI first:",
+              "  " + soxx_map.breadth_line(soxx_map.breadth(_pts))]
+        rows = [f"{t} {r:.0f}/{d:+.0f}%" for t, r, d in soxx_map.table_rows(_pts)]
+        for i in range(0, len(rows), 6):
+            L.append("  " + "  ".join(rows[i:i + 6]))
     for line in _narrative_text(ctx):
         L.append(line)
 
@@ -2306,6 +2444,14 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     soxl = quotes.get("SOXL") or {}
     soxl_rsi, soxl_rsi_date = fetch_soxl_rsi(equity_asof, soxl.get("close"))
 
+    # Constituent map: RSI vs distance from the 52w high, one dot per name.
+    map_meta = {t: {"segment": SOXX_SEGMENTS.get(t, ""),
+                    "market_cap": (soxx_meta.get(t) or {}).get("market_cap")
+                                  or (universe.get(t) or {}).get("market_cap")}
+                for t in holdings}
+    map_points, map_png = build_soxx_map(holdings, map_meta,
+                                         {**soxx_quotes, **quotes}, equity_asof)
+
     # The scan cache carries no prices, so the daily move comes from the quote
     # sweep above -- which is why the scan tickers were added to it.
     for row in scan_rows:
@@ -2400,6 +2546,7 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
         "soxl_rsi": soxl_rsi, "soxl_rsi_date": soxl_rsi_date,
         "sector_hz": sector_hz,
         "soxx_up": soxx_up, "soxx_down": soxx_down, "narrative": narrative,
+        "soxx_map_points": map_points, "soxx_map_png": map_png,
         "holdings_n": len(holdings), "holdings_asof": holdings_asof(),
         "winners": winners, "losers": losers, "reasons": reasons,
         "scan_top": scan_top, "scan_liquid": scan_liquid,
@@ -2644,22 +2791,25 @@ def main() -> int:
             f"retry on the next scheduled run. Use --force to send anyway.")
         return _finish("skipped", session, "incomplete: " + "; ".join(ctx["problems"]))
 
-    def _archive(report: str, html_body: str) -> Path:
+    def _archive(report: str, html_body: str, images: dict | None = None) -> Path:
         """Write the archive, never replacing a richer report with a thinner one
         (a retry that lost its news destroyed a good report once already). The
         filename carries the report, so the two cannot clobber each other."""
         REPORTS_DIR.mkdir(exist_ok=True)
         out = REPORTS_DIR / f"{session}_{report}.html"
-        if out.exists() and out.stat().st_size > len(html_body.encode()) and not args.force:
+        # Sizes are compared WITH the chart inlined, since that is what the
+        # existing file on disk holds too.
+        to_write = inline_images_for_archive(html_body, images) if images else html_body
+        if out.exists() and out.stat().st_size > len(to_write.encode()) and not args.force:
             log(f"keeping existing {out.name} ({out.stat().st_size:,} bytes) -- "
-                f"this run produced less ({len(html_body):,}).")
+                f"this run produced less ({len(to_write):,}).")
         else:
-            out.write_text(html_body, encoding="utf-8")
-            log(f"saved {out}  ({len(html_body):,} bytes, {time.time() - t0:.0f}s)")
+            out.write_text(to_write, encoding="utf-8")
+            log(f"saved {out}  ({len(to_write):,} bytes, {time.time() - t0:.0f}s)")
         return out
 
     def _send(report: str, subject: str, html_body: str, text_body: str,
-              sender_name: str) -> dict:
+              sender_name: str, images: dict | None = None) -> dict:
         """Send one report and mark only that report. A failure here must leave
         the OTHER report's state untouched, which is the whole reason
         sent_sessions.txt is keyed per report."""
@@ -2668,7 +2818,7 @@ def main() -> int:
         try:
             import mailer
             to = mailer.send_html(subject, html_body, text_body,
-                                  sender_name=sender_name)
+                                  sender_name=sender_name, inline_images=images)
             mark_sent(session, report)
             log(f"emailed {report} to {to} (session {session})")
             return {"outcome": "sent", "detail": to, "exit_code": 0}
@@ -2682,9 +2832,10 @@ def main() -> int:
 
     if close_pending:
         html_body, text_body = render_within_budget(ctx)
-        out = _archive("close", html_body)
+        images = inline_images(ctx)
+        out = _archive("close", html_body, images)
         reports["close"] = _send("close", ctx["subject"], html_body, text_body,
-                                 "Market Close")
+                                 "Market Close", images)
         status = max(status, reports["close"]["exit_code"])
 
     if scan_pending:
