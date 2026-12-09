@@ -1000,6 +1000,9 @@ NEWS_TIMEOUT_S = 420
 QUALITY_MIN_COVERAGE = 0.90
 QUALITY_MIN_HORIZONS = 0.50
 BODY_DEADLINE_S = 200
+# Below this share of articles with readable text, log a WARNING. A normal run
+# gets ~50% (Yahoo-hosted copies extract reliably; paywalls and Google links do not).
+NEWS_MIN_BODY_SHARE = 0.10
 # The fallback pass is Google-only (plain urllib, cannot abort) and fetches no
 # bodies, so it is quick: ~0.3 s politeness delay per ticker.
 NEWS_RETRY_TIMEOUT_S = 180
@@ -1098,6 +1101,12 @@ def attach_news(movers: list[dict], hours: int = 48, limit: int = 6,
     log(f"  news: {got}/{len(movers)} movers have articles in the last {hours}h "
         f"({total} articles, {bodies} with readable text)"
         + (f"; fetch FAILED for {failed}" if failed else ""))
+    # 2026-10-01 to 2026-12-08 every run logged "0 with readable text" and
+    # nothing noticed: Yahoo retired the news endpoint yfinance used (HTTP 404)
+    # and the reasons ran on headlines alone for ten weeks. Make it loud.
+    if total >= 20 and bodies < NEWS_MIN_BODY_SHARE * total:
+        log(f"  WARNING news: only {bodies}/{total} articles have readable text -- "
+            f"a news source has probably broken (see news_fetcher.fetch_yahoo_news)")
 
 
 _REASON_PROMPT = """You are writing a factual daily market-close briefing.
@@ -1861,8 +1870,10 @@ def render_html(ctx: dict) -> str:
              + (f' ({ctx["unavailable_n"]} screened tickers had no Yahoo data today '
                 f'&mdash; delistings or renames &mdash; and were excluded)'
                 if ctx.get("unavailable_n") else "")
-             + f'. Headlines from Google News (last 48h)'
-             f'{"; one-line reasons synthesised by Gemini from those headlines only" if ctx["reasons"] else ""}. '
+             + f'. News from Yahoo Finance, Finviz and Google News (last 48h)'
+             + (f'; article text retrieved for {ctx["news_bodies"]}/{ctx["news_total"]} '
+                f'winner/loser articles' if ctx.get("news_total") else "")
+             + f'{"; one-line reasons synthesised by Gemini from those articles only" if ctx["reasons"] else ""}. '
              f'5d/3m/1y price is a spot change; volume compares the window average '
              f'against the preceding window. '
              f'Informational only &mdash; not investment advice.</div></div>'
@@ -2383,6 +2394,12 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     for pr in problems:
         log(f"  QUALITY: {pr}")
 
+    # Shown in the footer every day, so a broken body source is visible in the
+    # email itself rather than only in a log line (see attach_news).
+    news_total = sum(len(m.get("news") or []) for m in winners + losers)
+    news_bodies = sum(1 for m in winners + losers
+                      for a in (m.get("news") or []) if a.get("body"))
+
     spy, qqq = quotes.get("SPY"), quotes.get("QQQ")
     bits = [f'{n} {q["pct_change"]:+.2f}%' for n, q in (("SPY", spy), ("QQQ", qqq)) if q]
     try:
@@ -2405,6 +2422,7 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
         "scan_top": scan_top, "scan_liquid": scan_liquid,
         "universe_n": len(universe),
         "unavailable_n": unavailable,
+        "news_total": news_total, "news_bodies": news_bodies,
         "problems": problems,
         "filtered_n": len(rejected),
         "subject": "Market Close — " + headline_date + (" — " + " · ".join(bits) if bits else ""),

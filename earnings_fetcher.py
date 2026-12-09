@@ -110,17 +110,23 @@ def fetch_earnings_for_date(session: requests.Session, date_str: str) -> dict:
 
     soup = BeautifulSoup(resp.text, "html.parser")
     script_tag = soup.find("script", id="route-init-data")
-    if not script_tag:
-        print(f"  {date_str}: no route-init-data — no earnings this day")
-        return {}
+    if script_tag:
+        bootstrap = json.loads(script_tag.string)
+    else:
+        # Finviz stopped embedding route-init-data in the page around
+        # 2026-10-29 (every day since logged 0 tickers). The JSON API that
+        # serves pages 2+ also serves page 1, with totalPages at top level.
+        r1 = session.get(api_url, params={"dateFrom": date_str, "page": 1, "sort": SORT},
+                         headers=_make_headers(base_url), timeout=15)
+        if r1.status_code != 200:
+            print(f"  {date_str}: API page 1 HTTP {r1.status_code} — skipping")
+            return {}
+        bootstrap = r1.json()
 
-    bootstrap   = json.loads(script_tag.string)
     items_p1    = _extract_items(bootstrap)
-    total_pages = (
-        bootstrap.get("data", bootstrap)
-        .get("entries", {})
-        .get("totalPages", 1)
-    )
+    _root       = bootstrap.get("data", bootstrap)
+    total_pages = (_root.get("entries", {}).get("totalPages")
+                   or _root.get("totalPages") or 1)
 
     for item in items_p1:
         if item.get("ticker"):

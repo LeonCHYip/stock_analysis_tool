@@ -145,8 +145,8 @@ def build_query(ticker: str, name: str | None) -> str:
 # base64-decoding the id nor Google's batchexecute resolver works any more, so
 # those links cannot be followed to fetch text.
 #
-# Yahoo's per-ticker feed returns DIRECT publisher URLs, so it is used as the
-# body source. The two are merged and de-duplicated by title.
+# Yahoo (search API) and Finviz return DIRECT links, so they are the body
+# sources. All three are merged and de-duplicated by title.
 
 import concurrent.futures
 import json as _json
@@ -230,57 +230,139 @@ def _fetch_body(url: str) -> str:
 
 
 def fetch_yahoo_news(ticker: str, hours: int = 48, limit: int = 10) -> list[dict]:
-    """Recent stories for one ticker from Yahoo, with direct publisher links.
+    """Recent stories for one ticker from Yahoo, with direct links.
 
-    Uses yfinance, which routes through curl_cffi/libcurl-impersonate. Yahoo's
-    search endpoint answers 429 to plain urllib because it wants the
-    cookie/crumb handshake curl_cffi performs, so this dependency is not
-    avoidable if article bodies are wanted.
+    Source: Yahoo's search API (v1/finance/search, via yfinance's `yf.Search`).
+    Until 2026-09-30 this used `yf.Ticker(t).news`, which posts to Yahoo's
+    `finance.yahoo.com/xhr/ncp` endpoint. That endpoint has answered HTTP 404
+    since 2026-10-01; yfinance swallows it and returns [], so every newsletter
+    from Oct 1 to Dec 8 went out with ZERO article bodies ("bodies: 0/N") and
+    nothing flagged it. The search API returns the same Yahoo stories, each
+    tagged with `relatedTickers`, and its links are mostly Yahoo-hosted copies
+    (finance.yahoo.com/...), whose text extracts reliably: 32/36 in testing
+    vs 0/13 for paywalled publisher links (Barron's, WSJ, MarketWatch).
 
-    libcurl-impersonate has aborted the process (SIGABRT inside SSL_write)
-    during a live run while Yahoo was rate-limiting. A native abort cannot be
-    caught in Python, which is why callers run this module as a SUBPROCESS --
-    see __main__ below and daily_close.attach_news.
+    Uses yfinance, which routes through curl_cffi/libcurl-impersonate (Yahoo
+    wants the cookie/crumb handshake). libcurl-impersonate has aborted the
+    process (SIGABRT inside SSL_write) during a live run while Yahoo was
+    rate-limiting. A native abort cannot be caught in Python, which is why
+    callers run this module as a SUBPROCESS -- see __main__ below and
+    daily_close.attach_news.
     """
     try:
         import yfinance as yf
-        raw = yf.Ticker(ticker).news or []
+        raw = yf.Search(ticker, max_results=0, news_count=max(limit, 10),
+                        include_research=False, raise_errors=False).news or []
     except Exception:
         return []
 
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     items: list[dict] = []
-    for entry in raw:
-        c = entry.get("content") or entry
+    for c in raw:
         title = (c.get("title") or "").strip()
-        if not title:
+        link = (c.get("link") or "").strip()
+        if not title or not link:
             continue
-
-        link = c.get("clickThroughUrl") or c.get("canonicalUrl") or {}
-        link = link.get("url", "") if isinstance(link, dict) else (c.get("link") or "")
-        if not link:
+        # A symbol search can surface stories that merely mention the string.
+        # Keep a story only if Yahoo tags it with this ticker (or tags nothing).
+        related = c.get("relatedTickers") or []
+        if related and ticker.upper() not in {str(r).upper() for r in related}:
             continue
-
         published = None
-        if c.get("pubDate"):
-            try:
-                published = datetime.fromisoformat(str(c["pubDate"]).replace("Z", "+00:00"))
-            except ValueError:
-                published = None
-        elif c.get("providerPublishTime"):
+        if c.get("providerPublishTime"):
             try:
                 published = datetime.fromtimestamp(float(c["providerPublishTime"]), timezone.utc)
             except (TypeError, ValueError, OSError):
                 published = None
         if published is not None and published < cutoff:
             continue
-
-        prov = c.get("provider")
-        publisher = (prov.get("displayName", "") if isinstance(prov, dict)
-                     else str(c.get("publisher") or ""))
-        items.append({"title": title, "publisher": publisher, "link": link,
-                      "published": published, "age": _age_label(published), "body": ""})
+        items.append({"title": title, "publisher": str(c.get("publisher") or ""),
+                      "link": link, "published": published,
+                      "age": _age_label(published), "body": ""})
+    items.sort(key=lambda it: it["published"] or datetime.min.replace(tzinfo=timezone.utc),
+               reverse=True)
     return items[:limit]
+
+
+# Finviz quote-page news table: a second, independent source that needs only
+# plain urllib (cannot abort), so it also serves the crash-proof retry pass.
+# Most of its links are Yahoo-hosted copies (42/42 extracted in testing);
+# relative /news/... links are Finviz's own pages with no extractable body and
+# are kept as headlines only. Row times are US/Eastern: the first row of each
+# day reads "Dec-08-26 01:28PM" (or "Today 12:58AM"), later rows "12:53AM".
+_FINVIZ_QUOTE = "https://finviz.com/quote.ashx?t={t}&p=d"
+_FINVIZ_DELAY_S = 0.5
+_last_finviz_at = 0.0
+
+
+def _finviz_throttle() -> None:
+    global _last_finviz_at
+    wait = _FINVIZ_DELAY_S - (time.monotonic() - _last_finviz_at)
+    if wait > 0:
+        time.sleep(wait)
+    _last_finviz_at = time.monotonic()
+
+
+def fetch_finviz_news(ticker: str, hours: int = 48, limit: int = 10) -> list[dict]:
+    """Recent stories for one ticker from Finviz's news table. Never raises."""
+    from zoneinfo import ZoneInfo
+    et = ZoneInfo("America/New_York")
+    try:
+        _finviz_throttle()
+        req = urllib.request.Request(_FINVIZ_QUOTE.format(t=urllib.parse.quote(ticker)),
+                                     headers={"User-Agent": _UA})
+        with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    tbl = re.search(r'(?s)id="news-table"(.*?)</table>', raw)
+    if not tbl:
+        return []
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    day = None
+    items: list[dict] = []
+    for row in re.findall(r"(?s)<tr[^>]*>(.*?)</tr>", tbl.group(1)):
+        cell = re.search(r"(?s)<td[^>]*>(.*?)</td>", row)
+        a = re.search(r'(?s)<a[^>]+class="tab-link-news"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', row)
+        if not cell or not a:
+            continue
+        stamp = _strip(cell.group(1))
+        m = re.match(r"(?:(Today|[A-Z][a-z]{2}-\d{2}-\d{2})\s+)?(\d{1,2}:\d{2}[AP]M)$", stamp)
+        if not m:
+            continue
+        if m.group(1) == "Today":
+            day = datetime.now(et).date()
+        elif m.group(1):
+            try:
+                day = datetime.strptime(m.group(1), "%b-%d-%y").date()
+            except ValueError:
+                continue
+        if day is None:
+            continue
+        try:
+            t = datetime.strptime(m.group(2), "%I:%M%p").time()
+        except ValueError:
+            continue
+        published = datetime.combine(day, t, tzinfo=et).astimezone(timezone.utc)
+        if published < cutoff:
+            break                                  # rows are newest-first
+        link = html.unescape(a.group(1))
+        if link.startswith("/"):
+            link = "https://finviz.com" + link
+        pub = re.search(r"(?s)news-link-right.*?<span>\(?(.*?)\)?</span>", row)
+        items.append({"title": _strip(a.group(2)),
+                      "publisher": _strip(pub.group(1)) if pub else "Finviz",
+                      "link": link, "published": published,
+                      "age": _age_label(published), "body": ""})
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _fetchable(link: str) -> bool:
+    """Links whose text has extracted reliably in testing."""
+    return "finance.yahoo.com/" in link
 
 
 def _norm_title(t: str) -> str:
@@ -300,10 +382,14 @@ def gather_meta(ticker: str, name: str | None, hours: int = 48,
     """
     google = fetch_headlines(build_query(ticker, name), hours=hours, limit=max_articles)
     yahoo = fetch_yahoo_news(ticker, hours=hours, limit=max_articles) if use_yahoo else []
+    # Finviz fills in when Yahoo is thin or unavailable (and always in the
+    # crash-proof retry mode, since it needs no curl_cffi).
+    finviz = (fetch_finviz_news(ticker, hours=hours, limit=max_articles)
+              if len([y for y in yahoo if _fetchable(y["link"])]) < 3 else [])
 
     merged: list[dict] = []
     seen: set[str] = set()
-    for item in yahoo + google:            # Yahoo first: its links are fetchable
+    for item in yahoo + finviz + google:   # direct, fetchable links first
         key = _norm_title(item["title"])
         if key and key not in seen:
             seen.add(key)
@@ -319,7 +405,11 @@ def fill_bodies(articles: list[dict], deadline_s: float = 180.0) -> int:
     at 20 tickers. Whatever has not returned by the deadline keeps its headline
     and an empty body.
     """
-    targets = [a for a in articles if a.get("link") and "news.google.com" not in a["link"]]
+    # Google News links are unfollowable redirects and Finviz's own /news/
+    # pages carry no extractable body, so neither is worth a pool slot.
+    targets = [a for a in articles if a.get("link")
+               and "news.google.com" not in a["link"]
+               and not a["link"].startswith("https://finviz.com/news/")]
     if not targets:
         return 0
 

@@ -67,8 +67,8 @@ config.py       ← Loads .env; exposes FMP_API_KEY (currently unused)
 | `app.py` | Streamlit UI — very large; contains all tab rendering, column group definitions (`VALUE_COL_GROUPS`), and user preference persistence (`user_prefs.json`) |
 | `storage.py` | DuckDB persistence layer. All active tables live here. Public API intentionally mirrors `db.py` to ease the migration. |
 | `technical_fetcher.py` | Downloads 3 years of OHLCV via `yf.download`, computes the full extended indicator set (RSI, MACD, BBands, ATR, ADX, Stochastic, EMA, Donchian, CMF, A/D, realised vol, max drawdown, gaps, rolling streaks), and stores to `tech_indicators`. Sets `is_finalized` based on whether NYSE has closed today. |
-| `fundamental_fetcher.py` | Two HTTP calls per ticker: (1) Yahoo `quoteSummary` for market cap, forward PE, P/B, margins, sector, next earnings date, insider activity; (2) Yahoo `v8/timeseries` for GAAP quarterly/annual EPS and revenue history. Stores to `fundamentals`. |
-| `earnings_fetcher.py` | Scrapes Finviz `/calendar/earnings` per trading day. Stores EPS estimates/actuals/surprises and 1D price reactions to `earnings_history`. Also computes extended post-earnings metrics (5D px/vol, rolling averages) from `price_history`. |
+| `fundamental_fetcher.py` | Two HTTP calls per ticker: (1) Yahoo `quoteSummary` for market cap, forward PE, P/B, margins, sector, next earnings date, insider activity; (2) Yahoo `fundamentals-timeseries` for quarterly/annual EPS, revenue and statement history. Yahoo has been emptying timeseries types without an error since Nov 2026; EPS, revenue and EBITDA are now filled from equivalents (see *Yahoo removes timeseries fields silently*). Stores to `fundamentals`. |
+| `earnings_fetcher.py` | Scrapes Finviz `/calendar/earnings` per trading day (page 1 via the JSON API since the HTML stopped embedding it, Oct 2026). Stores EPS estimates/actuals/surprises and 1D price reactions to `earnings_history`. Also computes extended post-earnings metrics (5D px/vol, rolling averages) from `price_history`. |
 | `indicators.py` | Pure scoring logic — no I/O. Takes `tech` + `fund` + `peer_data` dicts, returns `{T1..F6: {pass: "PASS/PARTIAL/FAIL/NA", detail: {...}}}`. |
 | `trigger_engine.py` | User-defined trigger conditions (e.g., "Daily Px% > 5") applied against `price_history`. Returns per-ticker price/volume returns between trigger start and end dates. |
 | `peers_fetcher.py` | Yahoo Finance `recommendationsbysymbol` endpoint → peer forward PE and P/B. In-memory cache per process. |
@@ -78,7 +78,7 @@ config.py       ← Loads .env; exposes FMP_API_KEY (currently unused)
 | `market_calendar.py` | NYSE calendar via `pandas_market_calendars`. `et_today()` always returns Eastern-timezone date regardless of user's local clock. |
 | `vpn_switcher.py` | Mullvad CLI wrapper. Used in bulk scan batches to rotate IP between yfinance request groups to reduce rate-limiting. Optional — gracefully skips if `mullvad` not in PATH. |
 | `daily_email/daily_close.py` | Daily post-close email newsletter: index board (incl. gold/crypto), SOXL RSI + constituent movers, and top-10/bottom-10 $10B+ movers with sector, industry, AI reason and 48h news. Fetches **all prices live from yfinance** and opens DuckDB **read-only** for market cap/sector/industry only. Reads shared `config.py` / `market_calendar.py` from the repo root via a `sys.path` append. Scheduled by `daily_email/com.leon.dailyclose.plist`. |
-| `daily_email/news_fetcher.py` | Google News RSS search with the `when:<N>h` recency operator. Never raises — a failed fetch returns `[]`. |
+| `daily_email/news_fetcher.py` | Headlines from Yahoo's search API (`yf.Search`), Finviz's quote-page news table and Google News RSS (`when:<N>h`), plus article text from the Yahoo/Finviz links. Never raises — a failed fetch returns `[]`. |
 | `daily_email/mailer.py` | Gmail SMTP (`smtp.gmail.com:465`) multipart HTML+text sender. Needs a Google **App Password**, not the account password. `recipients()` reads `recipients.json`, falling back to `NEWSLETTER_TO`. |
 | `daily_email/newsletter_control.py` | Start/stop the launchd schedule, report its health, edit recipients, and launch detached manual runs. Drives the sidebar panel; no Streamlit import. |
 | `db.py` | Legacy SQLite schema and query helpers. **Not actively used** — kept as historical reference and because `main.py` still imports it. |
@@ -230,6 +230,44 @@ re-imports changed local modules, so the page gets a *new* `storage` (fresh `_gl
 `_db_lock`) and a *new* `scan_state` (empty `PROC_SCAN`, reset locks) while every background thread
 still holds the old ones. On 2026-10-01 a click on "Refresh Stale Data" right after such an edit
 hung the script run with no scan launched.
+
+### Yahoo removes timeseries fields silently (Nov–Dec 2026)
+Yahoo's `ws/fundamentals-timeseries` endpoint has been withdrawing data types in waves. A withdrawn
+type still comes back as an item, but as a bare `{"meta": {...}}` with **no data list, no error and
+no 401/429**, on both query1 and query2. `_fetch_timeseries` reads that as "no data", so the column
+is stored NULL and nothing fails. yfinance's own `quarterly_income_stmt` loses the same rows.
+
+* **2026-11-30 ~17:00 CST**: every per-share and share-count type (Basic/Diluted EPS, Basic/Diluted
+  AverageShares, trailingBasicEPS). `q_eps`/`a_eps`/`a_eps_yoy` went ~95–100% NULL. Fix:
+  `_derive_eps_entries` builds BasicEPS-shaped entries as `NetIncomeCommonStockholders /
+  OrdinarySharesNumber` **only when Yahoo's EPS lists are empty**, so a restored field wins again
+  automatically. Matches the old stored values within ~1–4% for most names (period-end vs weighted
+  shares). `_derived_eps_plausible` rejects it against `trailingEps` for USD reporters only (BRK-B:
+  A-share units make it ~1,500× too large -> NULL). Non-USD reporters now get EPS per **ordinary**
+  share in local currency (TSM ~5× lower than the old per-ADR figure; YoY unchanged). The NI series
+  lags a new report by weeks, so for USD reporters a newer Finviz `eps_gaap_act` supplies the
+  quarterly EPS **level** (YoY stays on `earningsGrowth`). `raw_info_json.epsDerived` marks it.
+* **2026-12-07 ~17:00 CST**: TotalRevenue and EBITDA (quarterly + annual). Broke F1/F2 (positive
+  revenue) and F4 (annual revenue growth); F3 survived on `financialData.revenueGrowth`. Fix:
+  `_apply_ts_fallbacks` fills TotalRevenue <- OperatingRevenue (identical for 36/40 incl. banks;
+  some REITs/MLPs a few % off) and EBITDA <- EBIT + ReconciledDepreciation (exact; that is how
+  Yahoo builds it). **NormalizedEBITDA is not a substitute** — it strips unusual items.
+  `raw_info_json.tsFallbacks` lists what was filled.
+
+**Spotting the next one:** the null share of each column per `fetched_at` hour in `fundamentals`
+(the break shows up mid-scan as a step from ~3% to ~100%), then request the type for AAPL live and
+look for an item with no data list. After a fix, a full rescan from the app is needed (fundamentals
+are re-fetched by the scan; restart Streamlit first so the scan thread loads the new code).
+
+### Finviz earnings calendar (`earnings_fetcher.py`)
+Since **2026-10-29** the `/calendar/earnings` HTML no longer embeds the `route-init-data` JSON, so
+every day logged `ticker_count=0` in `earnings_fetch_log` — mid earnings season — and was then
+treated as done. Page 1 now comes from `/api/calendar/earnings?dateFrom=…&page=1` (the endpoint
+that already served pages 2+; `totalPages` is top-level). A run of `ticker_count=0` on trading days
+means the format changed again. To backfill: delete those 0-count log rows, then
+`earnings_fetcher.py --daily --lookback N` (Oct 29–Dec 4 restored 3,637 rows on 2026-12-05).
+Finviz's EPS feeds the quarterly-EPS override in `fundamental_fetcher.py`, so a dead scraper also
+leaves recent reporters' EPS a quarter stale.
 
 ### yfinance Rate Limiting
 The fundamental fetcher retries with delays `[5, 10, 20]` seconds on 401/rate-limit responses. The VPN switcher (`vpn_switcher.py`) can rotate the Mullvad exit node between batch groups to avoid IP-level blocks. It is optional and silently skips if `mullvad` is not in PATH.
@@ -440,6 +478,23 @@ true move was -0.47%, and QQQ showed the previous day's price outright. The endp
 cookie/crumb handshake, so it is called through `yfinance.data.YfData` (a bare request returns
 401). It also batches ~100 symbols per call, making the large-cap sweep ~5 s instead of ~90 s.
 Order of preference: quote endpoint -> `price_history` -> daily bars.
+
+**Article text comes from Yahoo's search API, not `Ticker.news` (Dec 2026).** `yf.Ticker(t).news`
+posts to `finance.yahoo.com/xhr/ncp`, which has returned **HTTP 404 since 2026-10-01**; yfinance
+swallows it and returns `[]`. Google News links are unfollowable redirects, so from Oct 1 to Dec 8
+every run logged `bodies: 0/N` and Gemini worked from headlines alone — for ten weeks, unnoticed.
+`fetch_yahoo_news` now uses `yf.Search(ticker, news_count=…)` (same Yahoo stories, filtered on
+`relatedTickers` so "AES" does not pull in epilepsy-conference news). Its links are mostly
+Yahoo-hosted copies, whose text extracts reliably (~90%); paywalled publishers (Barron's, WSJ,
+MarketWatch) never do. `fetch_finviz_news` (quote-page news table, plain urllib, times in ET) fills
+in when Yahoo returns fewer than 3 fetchable links and also serves the crash-proof `"yahoo": false`
+retry pass. Finviz's relative `/news/…` links have no extractable body and are kept as headlines.
+A normal run now gets ~50% of all articles with text (Google-only items count in the denominator);
+September, when the old endpoint worked, was ~40–45%. Gemini explaining roughly a third to half of
+movers is normal — it may only use pre-close news, and many large-cap moves have none.
+**Guards so it cannot go silent again:** `attach_news` logs `WARNING news:` when under
+`NEWS_MIN_BODY_SHARE` (10%) of articles have text, and the close email's footer always states
+"article text retrieved for X/Y winner/loser articles".
 
 **The news phase runs as a subprocess.** Yahoo's feed needs yfinance's `curl_cffi` transport
 (plain urllib gets 429), and `libcurl-impersonate` has aborted the interpreter outright — SIGABRT

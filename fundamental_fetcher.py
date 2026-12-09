@@ -94,6 +94,16 @@ _TS_TYPES = [
     "quarterlyCashAndCashEquivalents","annualCashAndCashEquivalents",
     "quarterlyWorkingCapital",        "annualWorkingCapital",
     "quarterlyTotalAssets",           "annualTotalAssets",
+    # EPS fallback inputs: Yahoo stopped serving every per-share and share-count
+    # series (BasicEPS, DilutedEPS, *AverageShares) on 2026-11-30 -- the items
+    # come back as a bare {"meta": ...} with no data list. These still return.
+    "quarterlyNetIncomeCommonStockholders", "annualNetIncomeCommonStockholders",
+    "quarterlyOrdinarySharesNumber",        "annualOrdinarySharesNumber",
+    # Revenue / EBITDA fallback inputs: on 2026-12-07 Yahoo emptied
+    # TotalRevenue and EBITDA the same way (see _apply_ts_fallbacks).
+    "quarterlyOperatingRevenue",            "annualOperatingRevenue",
+    "quarterlyEBIT",                        "annualEBIT",
+    "quarterlyReconciledDepreciation",      "annualReconciledDepreciation",
 ]
 _TS_URLS = [
     "https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{sym}",
@@ -190,6 +200,91 @@ def _ts_yoy(entries: list, curr_idx: int = 0, prev_idx: int = 1) -> float | None
     if curr is None or prev is None or float(prev) == 0:
         return None
     return round((float(curr) - float(prev)) / abs(float(prev)) * 100, 2)
+
+
+def _sum_ts_by_date(a_ts: list, b_ts: list) -> list:
+    """Entries (newest-first) of a + b for every asOfDate present in both."""
+    b = {e.get("asOfDate"): _ts_value([e]) for e in b_ts}
+    out = []
+    for e in a_ts:
+        d, va = e.get("asOfDate"), _ts_value([e])
+        vb = b.get(d)
+        if d and va is not None and vb is not None:
+            out.append({"asOfDate": d, "periodType": e.get("periodType"),
+                        "derived": True, "reportedValue": {"raw": va + vb}})
+    return out
+
+
+def _apply_ts_fallbacks(ts: dict) -> list[str]:
+    """
+    Yahoo has been withdrawing timeseries types one group at a time without
+    an error: the item comes back as a bare {"meta": ...} with no data list.
+    2026-11-30: every per-share / share-count type (handled by the derived-EPS
+    path in fetch_fundamental). 2026-12-07: TotalRevenue and EBITDA.
+
+    Fill an empty primary series in place from equivalents that still return.
+    Checked against the last good stored values (2026-12-05):
+      TotalRevenue <- OperatingRevenue: identical for 36/40 tickers incl. banks,
+        38/40 within 5% (a few REITs/MLPs differ by a few %).
+      EBITDA <- EBIT + ReconciledDepreciation: identical for 28/30, which is
+        how Yahoo builds EBITDA. (NormalizedEBITDA is NOT a substitute: it
+        strips unusual items, only 9/29 annual values within 1%.)
+    Returns the names of the series that were filled, for raw_info_json.
+    """
+    used = []
+    for p in ("quarterly", "annual"):
+        if not ts.get(f"{p}TotalRevenue") and ts.get(f"{p}OperatingRevenue"):
+            ts[f"{p}TotalRevenue"] = ts[f"{p}OperatingRevenue"]
+            used.append(f"{p}TotalRevenue<-OperatingRevenue")
+        if not ts.get(f"{p}EBITDA"):
+            ebitda = _sum_ts_by_date(ts.get(f"{p}EBIT", []),
+                                     ts.get(f"{p}ReconciledDepreciation", []))
+            if ebitda:
+                ts[f"{p}EBITDA"] = ebitda
+                used.append(f"{p}EBITDA<-EBIT+ReconciledDepreciation")
+    return used
+
+
+# Derived-EPS guard: reject when derived TTM EPS and Yahoo's quoted trailingEps
+# differ by more than this factor (plus a small absolute slack for near-zero EPS).
+# Catches share-class unit mismatches -- BRK-B's OrdinarySharesNumber is in
+# A-share units, which makes NI/shares ~1,500x too large.
+_DERIVED_EPS_MAX_RATIO = 3.0
+_DERIVED_EPS_SLACK     = 0.5
+
+
+def _derive_eps_entries(ni_ts: list, sh_ts: list) -> list:
+    """
+    Build BasicEPS-shaped timeseries entries (newest-first) as
+    NetIncomeCommonStockholders / OrdinarySharesNumber for each period where
+    both exist. Period-end shares stand in for the weighted average Yahoo no
+    longer serves: within ~1-4% for most large caps, worse where the share
+    count moved a lot during the period (buybacks, issuance).
+    """
+    shares = {e.get("asOfDate"): _ts_value([e]) for e in sh_ts}
+    out = []
+    for e in ni_ts:
+        d  = e.get("asOfDate")
+        ni = _ts_value([e])
+        sh = shares.get(d)
+        if d and ni is not None and sh:
+            out.append({"asOfDate": d, "periodType": e.get("periodType"),
+                        "derived": True,
+                        "reportedValue": {"raw": round(ni / sh, 4)}})
+    return out
+
+
+def _derived_eps_plausible(q_eps_ts: list, a_eps_ts: list, trailing_eps) -> bool:
+    """Cross-check derived EPS against Yahoo's quoted trailingEps."""
+    if trailing_eps is None:
+        return True        # nothing to check against; keep
+    q = [_ts_value(q_eps_ts, i) for i in range(4)]
+    ttm = sum(q) if all(v is not None for v in q) else _ts_value(a_eps_ts, 0)
+    if ttm is None:
+        return True
+    a, b = abs(ttm), abs(float(trailing_eps))
+    return (a <= _DERIVED_EPS_MAX_RATIO * b + _DERIVED_EPS_SLACK and
+            b <= _DERIVED_EPS_MAX_RATIO * a + _DERIVED_EPS_SLACK)
 
 
 # ── API call helpers ──────────────────────────────────────────────────────────
@@ -400,6 +495,7 @@ def fetch_fundamental(ticker: str,
 
         # ── Call 2: v8 timeseries — GAAP EPS + revenue for Q and annual ───────
         ts = _fetch_timeseries(stock, sym)
+        ts_fallbacks = _apply_ts_fallbacks(ts)
 
         q_eps_ts  = ts.get("quarterlyBasicEPS",    [])
         q_rev_ts  = ts.get("quarterlyTotalRevenue", [])
@@ -435,6 +531,26 @@ def fetch_fundamental(ticker: str,
         q_ta_ts   = ts.get("quarterlyTotalAssets",            [])
         a_ta_ts   = ts.get("annualTotalAssets",               [])
 
+        # ── EPS fallback (Yahoo removed BasicEPS on 2026-11-30) ──────────────
+        # Synthesised entries have the same shape, so YoY, end dates and the
+        # Finviz prior-year lookup below work unchanged.
+        eps_derived = False
+        if not q_eps_ts and not a_eps_ts:
+            dq = _derive_eps_entries(ts.get("quarterlyNetIncomeCommonStockholders", []),
+                                     ts.get("quarterlyOrdinarySharesNumber", []))
+            da = _derive_eps_entries(ts.get("annualNetIncomeCommonStockholders", []),
+                                     ts.get("annualOrdinarySharesNumber", []))
+            # trailingEps is quoted per listed share in USD; for a non-USD
+            # reporter the derived figure is local currency per ordinary share
+            # (same basis BasicEPS had), so the cross-check would be meaningless.
+            _fc = _raw(fin_m, "financialCurrency")
+            _chk = _raw(stats_m, "trailingEps") if (not _fc or _fc == "USD") else None
+            if (dq or da) and _derived_eps_plausible(dq, da, _chk):
+                q_eps_ts, a_eps_ts, eps_derived = dq, da, True
+            elif dq or da:
+                print(f"  [fund] {sym}: derived EPS rejected (vs trailingEps "
+                      f"{_raw(stats_m, 'trailingEps')}) -- leaving EPS null")
+
         # Quarterly fields (GAAP Basic EPS from timeseries)
         q_revenue  = _ts_value(q_rev_ts, 0)
         q_eps      = _ts_value(q_eps_ts, 0)
@@ -455,7 +571,8 @@ def fetch_fundamental(ticker: str,
             q_eps_source = "Yahoo Finance financialData.earningsGrowth"
         else:
             q_eps_yoy    = _ts_yoy(q_eps_ts, 0, 4)   # same quarter last year
-            q_eps_source = "Computed from quarterlyBasicEPS timeseries"
+            q_eps_source = ("Computed from derived EPS (NetIncomeCommon / OrdinaryShares)"
+                            if eps_derived else "Computed from quarterlyBasicEPS timeseries")
             # Last resort: non-GAAP epsActual from earningsHistory
             if q_eps_yoy is None and len(eps_hist) >= 5:
                 q_eps_yoy    = _ts_yoy(
@@ -680,6 +797,14 @@ def fetch_fundamental(ticker: str,
                         q_eps_yoy    = None
                         q_eps_source = f"Finviz EPS GAAP Act ({fviz_date}) — YoY unavailable"
                     _did_override = True
+                elif eps_derived and _eps_overridden and not _is_foreign:
+                    # Derived EPS (NetIncomeCommon series) lags the report by
+                    # weeks -- NVDA reported 2026-11-19 and its NI series still
+                    # ended 2026-07-31 on 12-05, whereas BasicEPS used to update
+                    # within a day. Take the newer quarter's EPS LEVEL from
+                    # Finviz; YoY stays on Yahoo's earningsGrowth (rule above).
+                    q_eps      = _safe(fviz["eps_gaap_act"])
+                    q_end_date = None
 
                 if _did_override:
                     # Persist recomputed YoY, and clear Yahoo's now-stale
@@ -698,6 +823,8 @@ def fetch_fundamental(ticker: str,
             "longName":             price_m.get("longName") or None,
             "longBusinessSummary":  profile.get("longBusinessSummary") or None,
             "earningsDate":         earnings_date_epochs,
+            "epsDerived":           eps_derived,   # True = NI-common / shares fallback
+            "tsFallbacks":          ts_fallbacks,  # series filled by _apply_ts_fallbacks
             "marketCap":            market_cap,
             "forwardPE":            forward_pe,
             "priceToBook":          pb_ratio,
@@ -854,7 +981,9 @@ def fetch_fundamental(ticker: str,
             "q_rev_source":  q_rev_source,
             "q_eps_source":  q_eps_source,
             "a_rev_source":  "Computed from annualTotalRevenue timeseries",
-            "a_eps_source":  "Computed from annualBasicEPS timeseries",
+            "a_eps_source":  ("Derived: annualNetIncomeCommonStockholders / annualOrdinarySharesNumber"
+                              if eps_derived else "Computed from annualBasicEPS timeseries"),
+            "eps_derived":   eps_derived,
             "q_end_date":    q_end_date,
             "a_end_date":    a_end_date,
             "forward_pe":    forward_pe,
