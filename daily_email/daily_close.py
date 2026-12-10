@@ -175,6 +175,10 @@ INDEX_ALT = [
 # that renders at module scope, so importing it would execute the whole app.
 SOXL_RSI_BUY_THRESHOLD = 35.0
 SOXL_RSI_SELL_THRESHOLD = 70.2
+# The two rows of section 3's overview table: the leveraged fund and the
+# unleveraged index fund it tracks (3x the ICE semiconductor index, which SOXX
+# also follows). The buy/sell bands above apply to SOXL only.
+SOXL_PANEL = (("SOXL", "3x daily semiconductors"), ("SOXX", "Semiconductor index, 1x"))
 
 LARGE_CAP_MIN = 10e9
 MOVERS_N = 10
@@ -1178,10 +1182,10 @@ def fetch_daily_moves(tickers: list[str], label: str = "") -> dict[str, dict]:
     return out
 
 
-def fetch_soxl_rsi(session: str | None = None,
-                   latest_close: float | None = None) -> tuple[float | None, str | None]:
-    """RSI(14) for SOXL, computed as technical_fetcher.py:319 does so the number
-    agrees with the rest of the tool.
+def fetch_rsi(ticker: str, session: str | None = None,
+              latest_close: float | None = None) -> tuple[float | None, str | None]:
+    """RSI(14) for one ticker, computed as technical_fetcher.py:319 does so the
+    number agrees with the rest of the tool. Used for SOXL and SOXX.
 
     When Yahoo's history has not yet published `session`, the quote close is
     appended so the RSI describes the session the newsletter reports. Without
@@ -1189,10 +1193,11 @@ def fetch_soxl_rsi(session: str | None = None,
     """
     try:
         with YF_DL_LOCK:
-            df = yf.download("SOXL", period="6mo", progress=False, auto_adjust=False,
+            df = yf.download(ticker, period="6mo", progress=False, auto_adjust=False,
                              threads=False, session=YF_SESSION)
         if isinstance(df.columns, pd.MultiIndex):
-            df = df.xs("SOXL", axis=1, level=1) if "SOXL" in df.columns.get_level_values(1) else df["SOXL"]
+            df = (df.xs(ticker, axis=1, level=1)
+                  if ticker in df.columns.get_level_values(1) else df[ticker])
         close = df["Close"].dropna()
         if len(close) < 20:
             return None, None
@@ -1208,8 +1213,13 @@ def fetch_soxl_rsi(session: str | None = None,
         rsi = ta.momentum.RSIIndicator(close, window=14).rsi()
         return _safe(rsi.iloc[-1]), close.index[-1].date().isoformat()
     except Exception as exc:
-        log(f"WARN: SOXL RSI computation failed ({type(exc).__name__}: {exc}).")
+        log(f"WARN: {ticker} RSI computation failed ({type(exc).__name__}: {exc}).")
         return None, None
+
+
+def fetch_soxl_rsi(session: str | None = None,
+                   latest_close: float | None = None) -> tuple[float | None, str | None]:
+    return fetch_rsi("SOXL", session, latest_close)
 
 
 SOXX_MAP_CID = "soxx_map"
@@ -2205,6 +2215,61 @@ def _sector_table(ctx: dict) -> str:
             f'<tr>{head}</tr>{"".join(body)}</table>')
 
 
+def _rsi_tone(ticker: str, rsi: float | None) -> str:
+    """SOXL's RSI is coloured against its buy/sell bands; SOXX has no bands."""
+    if rsi is None or ticker != "SOXL":
+        return INK
+    if rsi <= SOXL_RSI_BUY_THRESHOLD:
+        return GREEN
+    if rsi >= SOXL_RSI_SELL_THRESHOLD:
+        return RED
+    return INK
+
+
+def _soxl_panel_table(ctx: dict) -> str:
+    """Section 3's overview: SOXL and SOXX side by side -- close, daily move,
+    RSI(14) and the same 5d/3m/1y price and volume trios as the other tables."""
+    rows = ctx.get("soxl_panel") or []
+    if not rows:
+        return ""
+    cols = [("ETF", ""), ("Close", "r"), ("Chg", "r"), ("RSI(14)", "r"),
+            ("Px 5d/3m/1y", "r"), ("Vol 5d/3m/1y", "r")]
+    head = "".join(f'<th class="th {al}">{h}</th>' for h, al in cols)
+    body = []
+    for r in rows:
+        rsi = r.get("rsi")
+        rsi_cell = ("&mdash;" if rsi is None else
+                    f'<span style="color:{_rsi_tone(r["ticker"], rsi)};font-weight:700">'
+                    f'{rsi:.1f}</span>')
+        body.append(
+            f'<tr><td class="tc"><span class="tk">{_esc(r["ticker"])}</span>'
+            f'<div class="sg">{_esc(r.get("desc") or "")}</div></td>'
+            f'<td class="tc r">{_fmt_price(r.get("close"))}</td>'
+            f'<td class="tc r">{_pct_html(r.get("pct_change"))}</td>'
+            f'<td class="tc r">{rsi_cell}</td>'
+            f'<td class="tc r">{_trio([r.get("px_5d"), r.get("px_3m"), r.get("px_1y")])}</td>'
+            f'<td class="tc r">{_trio([r.get("vol_5d"), r.get("vol_3m"), r.get("vol_1y")])}</td>'
+            '</tr>')
+    return ('<table cellpadding="0" cellspacing="0" border="0" style="margin-top:10px">'
+            f'<tr>{head}</tr>{"".join(body)}</table>')
+
+
+def _soxl_panel_text(ctx: dict) -> list[str]:
+    """Plain-text twin of _soxl_panel_table."""
+    L = []
+    for r in ctx.get("soxl_panel") or []:
+        chg = r.get("pct_change")
+        rsi = r.get("rsi")
+        L.append(f'{r["ticker"]:<6}{_fmt_price(r.get("close")):>10}'
+                 f'{("n/a" if chg is None else f"{chg:+.2f}%"):>9}'
+                 f'   RSI(14) {"n/a" if rsi is None else f"{rsi:.1f}"}'
+                 f'   {r.get("desc") or ""}')
+        hz = _horizon_text(r)
+        if hz:
+            L.append(f'      {hz}')
+    return L
+
+
 def _sector_summary(ctx: dict) -> str:
     """'7/11 above MA20 · 5/11 above MA50 · ...' -- breadth at a glance."""
     rows = _sector_rows(ctx)
@@ -2348,7 +2413,7 @@ def render_html(ctx: dict) -> str:
     # 3. SOXL
     rsi, rsi_date = ctx["soxl_rsi"], ctx["soxl_rsi_date"]
     if rsi is None:
-        rsi_html = f'<span style="color:{GREY}">RSI(14) unavailable</span>'
+        rsi_html = f'<span style="color:{GREY}">SOXL RSI(14) unavailable</span>'
     else:
         if rsi <= SOXL_RSI_BUY_THRESHOLD:
             tone, band = GREEN, f"at/below buy threshold ({SOXL_RSI_BUY_THRESHOLD:g})"
@@ -2357,13 +2422,20 @@ def render_html(ctx: dict) -> str:
         else:
             tone, band = INK, f"neutral ({SOXL_RSI_BUY_THRESHOLD:g}-{SOXL_RSI_SELL_THRESHOLD:g})"
         rsi_html = (f'<span style="font-size:22px;font-weight:700;color:{tone}">{rsi:.1f}</span>'
-                    f'<span class="mm"> RSI(14) &middot; {band}</span>')
-    soxl = ctx["quotes"].get("SOXL")
-    soxl_line = (f'<span style="font-size:15px;font-weight:600">{_fmt_price(soxl["close"])}</span> '
-                 f'{_pct_html(soxl["pct_change"])}' if soxl else
-                 f'<span style="color:{GREY}">no data</span>')
+                    f'<span class="mm"> SOXL RSI(14) &middot; {band}</span>')
     p.append(_h2("3. SOXL", f"as of {_esc(rsi_date or eq_asof)}"))
-    p.append(f'<div style="margin-bottom:6px">{soxl_line}</div><div>{rsi_html}</div>')
+    panel = _soxl_panel_table(ctx)
+    if panel:
+        # The table carries SOXL's close and move next to SOXX's, so the old
+        # one-line SOXL price is not repeated above it; the big RSI stays as
+        # the section's signal.
+        p.append(f'<div>{rsi_html}</div>{panel}')
+    else:
+        soxl = ctx["quotes"].get("SOXL")
+        soxl_line = (f'<span style="font-size:15px;font-weight:600">{_fmt_price(soxl["close"])}</span> '
+                     f'{_pct_html(soxl["pct_change"])}' if soxl else
+                     f'<span style="color:{GREY}">no data</span>')
+        p.append(f'<div style="margin-bottom:6px">{soxl_line}</div><div>{rsi_html}</div>')
     p.append(_soxx_map_html(ctx))
     # Numbers first, then the read, then the evidence.
     p.append(f'<div class="lbl" style="margin-top:16px">Constituent movers</div>')
@@ -2794,8 +2866,12 @@ def render_text(ctx: dict) -> str:
 
     soxl = ctx["quotes"].get("SOXL")
     L += ["", "3. SOXL", "-" * 46]
-    L.append(f'close {_fmt_price(soxl["close"])}  {soxl["pct_change"]:+.2f}%' if soxl else "no data")
-    L.append(f'RSI(14) {ctx["soxl_rsi"]:.1f}' if ctx["soxl_rsi"] is not None else "RSI(14) unavailable")
+    panel_text = _soxl_panel_text(ctx)
+    if panel_text:
+        L += panel_text
+    else:
+        L.append(f'close {_fmt_price(soxl["close"])}  {soxl["pct_change"]:+.2f}%' if soxl else "no data")
+        L.append(f'RSI(14) {ctx["soxl_rsi"]:.1f}' if ctx["soxl_rsi"] is not None else "RSI(14) unavailable")
     _pts = ctx.get("soxx_map_points") or {}
     if _pts:
         L += ["", "  Constituent map (RSI(14) / % from 52w high), lowest RSI first:",
@@ -2997,6 +3073,8 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
     # rather than in main() after this function returns, as it used to be.
     soxl = quotes.get("SOXL") or {}
     soxl_rsi, soxl_rsi_date = fetch_soxl_rsi(equity_asof, soxl.get("close"))
+    soxx_rsi, soxx_rsi_date = fetch_rsi("SOXX", equity_asof,
+                                        (quotes.get("SOXX") or {}).get("close"))
 
     # Constituent map: RSI vs distance from the 52w high, one dot per name.
     map_meta = {t: {"segment": SOXX_SEGMENTS.get(t, ""),
@@ -3015,12 +3093,24 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
 
     # 5d/3m/1y for everything that gets rendered, in one download.
     rendered = winners + losers + soxx_up + soxx_down + scan_rows
-    horizon_tickers = {m["ticker"] for m in rendered} | {t for t, _ in SECTOR_ETFS}
+    horizon_tickers = ({m["ticker"] for m in rendered} | {t for t, _ in SECTOR_ETFS}
+                       | {t for t, _ in SOXL_PANEL})
     horizons = fetch_multi_horizon(sorted(horizon_tickers),
                                    latest={**cap_quotes, **soxx_quotes, **quotes},
                                    session=equity_asof)
     attach_horizons(rendered, horizons)
     sector_hz = {t: horizons.get(t, {}) for t, _ in SECTOR_ETFS}
+    _rsi = {"SOXL": (soxl_rsi, soxl_rsi_date), "SOXX": (soxx_rsi, soxx_rsi_date)}
+    soxl_panel = []
+    for t, desc in SOXL_PANEL:
+        q = quotes.get(t) or {}
+        hz = horizons.get(t) or {}
+        soxl_panel.append({
+            "ticker": t, "desc": desc,
+            "close": q.get("close"), "pct_change": q.get("pct_change"),
+            "rsi": _rsi[t][0], "rsi_date": _rsi[t][1],
+            **{k: hz.get(k) for k, _ in HZ_PRICE + HZ_VOL},
+        })
 
     # ── News + AI ────────────────────────────────────────────────────────────
     # ONE subprocess for the union of the large-cap movers and every SOXX
@@ -3120,6 +3210,7 @@ def build_report(quotes: dict, equity_asof: str, alt_asof: str,
         "headline_date": headline_date,
         "generated_at": datetime.now(CST).strftime("%Y-%m-%d %H:%M CST"),
         "soxl_rsi": soxl_rsi, "soxl_rsi_date": soxl_rsi_date,
+        "soxl_panel": soxl_panel,
         "sector_hz": sector_hz,
         "soxx_up": soxx_up, "soxx_down": soxx_down, "narrative": narrative,
         "soxx_map_points": map_points, "soxx_map_png": map_png,

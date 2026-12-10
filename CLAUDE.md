@@ -78,7 +78,7 @@ config.py       ← Loads .env; exposes FMP_API_KEY (currently unused)
 | `status_log.py` | Appends every watchlist Status change to `exports/status_log.jsonl` for `~/Code/trade_journal`. Called from `storage.save_status_for_ticker`; never raises. See *Status-change log* under Known Quirks before changing it. |
 | `market_calendar.py` | NYSE calendar via `pandas_market_calendars`. `et_today()` always returns Eastern-timezone date regardless of user's local clock. |
 | `vpn_switcher.py` | Mullvad CLI wrapper. Used in bulk scan batches to rotate IP between yfinance request groups to reduce rate-limiting. Optional — gracefully skips if `mullvad` not in PATH. |
-| `daily_email/daily_close.py` | Daily post-close email newsletter: index board (incl. gold/crypto), SOXL RSI + constituent movers, and top-10/bottom-10 $10B+ movers with sector, industry, AI reason and 48h news. Fetches **all prices live from yfinance** and opens DuckDB **read-only** for market cap/sector/industry only. Reads shared `config.py` / `market_calendar.py` from the repo root via a `sys.path` append. Scheduled by `daily_email/com.leon.dailyclose.plist`. |
+| `daily_email/daily_close.py` | Daily post-close email newsletter: index board (incl. gold/crypto), sector ETFs, SOXL/SOXX (close, move, RSI, 5d/3m/1y) + constituent movers, and top-10/bottom-10 $10B+ movers with sector, industry, AI reason and 48h news. Fetches **all prices live from yfinance** and opens DuckDB **read-only** for market cap/sector/industry only. Reads shared `config.py` / `market_calendar.py` from the repo root via a `sys.path` append. Scheduled by `daily_email/com.leon.dailyclose.plist`. |
 | `daily_email/news_fetcher.py` | Headlines from Yahoo's search API (`yf.Search`), Finviz's quote-page news table and Google News RSS (`when:<N>h`), plus article text from the Yahoo/Finviz links. Never raises — a failed fetch returns `[]`. |
 | `daily_email/mailer.py` | Gmail SMTP (`smtp.gmail.com:465`) multipart HTML+text sender. Needs a Google **App Password**, not the account password. `recipients()` reads `recipients.json`, falling back to `NEWSLETTER_TO`. |
 | `daily_email/newsletter_control.py` | Start/stop the launchd schedule, report its health, edit recipients, and launch detached manual runs. Drives the sidebar panel; no Streamlit import. |
@@ -455,14 +455,19 @@ with an empty one**, so a later `--no-news` or Gemini-failed rerun of the same s
 a good entry; same session re-runs upsert rather than append. The model-fallback/backoff loop is
 shared with the reasons call via `_gemini_json()`.
 
-**Each of sections 2 and 3 opens with a numbers-only overview table** (`_metrics_table`),
-then the narrative/heading, then the written-up blocks: scan first, read second. Section 2 lists
-the top-5/bottom-5 constituents with the daily move plus the 5d/3m/1y price and volume trios,
-sub-labelled by `SOXX_SEGMENTS` (memory / foundry / GPU-accelerator / …) rather than by sector,
-which is "Technology > Semiconductors" for nearly all of them and so says nothing. Section 3
-lists the top/bottom 10 with sector > industry, market cap and the same trios. The horizons are
-deliberately **not** repeated in the per-mover blocks below — that duplicated ~4 KB in a message
-Gmail clips.
+**The SOXL and large-cap sections (3 and 4) open with a numbers-only overview table**
+(`_metrics_table`), then the narrative/heading, then the written-up blocks: scan first, read
+second. Section 3 lists the top-5/bottom-5 constituents with the daily move plus the 5d/3m/1y
+price and volume trios, sub-labelled by `SOXX_SEGMENTS` (memory / foundry / GPU-accelerator / …)
+rather than by sector, which is "Technology > Semiconductors" for nearly all of them and so says
+nothing. Section 4 lists the top/bottom 10 with sector > industry, market cap and the same trios.
+The horizons are deliberately **not** repeated in the per-mover blocks below — that duplicated
+~4 KB in a message Gmail clips.
+
+Section 3 starts with SOXL's RSI(14) against its buy/sell bands, then `_soxl_panel_table`: SOXL
+and SOXX side by side (`SOXL_PANEL`) with close, daily move, RSI(14) and the 5d/3m/1y trios
+(added Dec 2026). SOXX's RSI comes from `fetch_rsi("SOXX", …)`, the same calculation as SOXL's,
+and is never coloured: the bands are SOXL's. Both ride the one `fetch_multi_horizon` download.
 
 **`fundamentals.raw_info_json` stores `longName`, never `shortName`** (`fundamental_fetcher.py:698`).
 `load_large_cap_universe()` asked for `$.shortName` and so returned an empty `name` for all 936
