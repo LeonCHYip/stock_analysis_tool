@@ -20,7 +20,7 @@ Raw data is on branch `claude/project-thread-gn13s7` under `data/` (CSV is gitig
 None of the horizons differs significantly from a random MU window of the same length
 (p 0.19–0.95, HAC standard errors for the overlapping 90d/1y windows). The 1-day move is large
 (average absolute move 6.3%) but has no direction on average. The 1y mean is pulled up by a few
-huge years (2003, 2009, 2016, 2020, 2025); the median is close to MU's normal yearly drift.
+few huge runs (reports from late 2024 to late 2025 gained 167–792% over the next year; Dec 2008 +323%; late 2012 +193–227%); the median is close to MU's normal yearly drift.
 
 ## Pre-earnings conditions
 
