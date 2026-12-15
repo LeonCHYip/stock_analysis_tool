@@ -35,7 +35,7 @@ def prices(out: Path):
 
 
 def earnings_yf(out: Path):
-    e = yf.Ticker("MU").get_earnings_dates(limit=120).reset_index()
+    e = yf.Ticker("MU").get_earnings_dates(limit=100).reset_index()
     e.columns = ["ts", "eps_est", "eps_act", "surprise_pct"] + list(e.columns[4:])
     e[["ts", "eps_est", "eps_act", "surprise_pct"]].to_csv(out / "earnings_yf.csv", index=False)
     print("yf earnings:", len(e), e.ts.min(), e.ts.max())
