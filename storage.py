@@ -2800,6 +2800,10 @@ def get_custom_period_returns(
       - "Cust Vol%"    : volume at end vs volume at start
       - "Cust Avg Vol%": 5d avg vol at end vs 5d avg vol at start
 
+    If a ticker has no bar on or before start_date (it listed after the
+    start), the start snaps forward to its first bar on or before end_date,
+    so the return is measured from the first available close.
+
     Returns {ticker: {col: float_or_None}}.
     """
     if not tickers:
@@ -2830,6 +2834,11 @@ def get_custom_period_returns(
             ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date DESC) AS rn
         FROM all_avgs WHERE date <= ?
     ),
+    first_after_start AS (
+        SELECT ticker, close, volume, close_5d_avg, vol_5d_avg,
+            ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date ASC) AS rn
+        FROM all_avgs WHERE date > ? AND date <= ?
+    ),
     end_ranked AS (
         SELECT ticker, close, volume, close_5d_avg, vol_5d_avg,
             ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date DESC) AS rn
@@ -2838,24 +2847,32 @@ def get_custom_period_returns(
     SELECT 'start' AS side, ticker, close, volume, close_5d_avg, vol_5d_avg
     FROM start_ranked WHERE rn = 1
     UNION ALL
+    SELECT 'first' AS side, ticker, close, volume, close_5d_avg, vol_5d_avg
+    FROM first_after_start WHERE rn = 1
+    UNION ALL
     SELECT 'end'   AS side, ticker, close, volume, close_5d_avg, vol_5d_avg
     FROM end_ranked WHERE rn = 1
     """
 
     con = _conn()
-    rows = con.execute(combined_sql, tickers + [start_date, end_date]).fetchall()
+    rows = con.execute(
+        combined_sql, tickers + [start_date, start_date, end_date, end_date]
+    ).fetchall()
 
     start_rows: dict[str, tuple] = {}
+    first_rows: dict[str, tuple] = {}
     end_rows:   dict[str, tuple] = {}
     for side, ticker, close, volume, c5a, v5a in rows:
         if side == "start":
             start_rows[ticker] = (close, volume, c5a, v5a)
+        elif side == "first":
+            first_rows[ticker] = (close, volume, c5a, v5a)
         else:
             end_rows[ticker]   = (close, volume, c5a, v5a)
 
     result: dict[str, dict] = {}
     for ticker in tickers:
-        s = start_rows.get(ticker)
+        s = start_rows.get(ticker) or first_rows.get(ticker)
         e = end_rows.get(ticker)
         if s is None or e is None:
             result[ticker] = {
