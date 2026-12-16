@@ -332,13 +332,22 @@ def _compute_all_indicators(ticker: str, df_raw: pd.DataFrame,
         bb_pct_b  = _bb.bollinger_pband()   # (close - lower) / (upper - lower)
 
         # ── ATR (14) ──────────────────────────────────────────────────────────
-        atr14_ser = ta.volatility.AverageTrueRange(high, low, close, window=14).average_true_range()
+        # Like ADX below, ta's ATR raises IndexError on fewer than `window` bars.
+        if n >= 14:
+            atr14_ser = ta.volatility.AverageTrueRange(high, low, close, window=14).average_true_range()
+        else:
+            atr14_ser = pd.Series(np.nan, index=close.index)
 
         # ── ADX (14) ──────────────────────────────────────────────────────────
-        _adx    = ta.trend.ADXIndicator(high, low, close, window=14)
-        adx14   = _adx.adx()
-        plus_di = _adx.adx_pos()
-        minus_di = _adx.adx_neg()
+        # ta's ADX raises IndexError below 2*window bars (fresh IPOs), which
+        # would abort the whole compute and skip the price_history write.
+        if n >= 2 * 14:
+            _adx    = ta.trend.ADXIndicator(high, low, close, window=14)
+            adx14   = _adx.adx()
+            plus_di = _adx.adx_pos()
+            minus_di = _adx.adx_neg()
+        else:
+            adx14 = plus_di = minus_di = pd.Series(np.nan, index=close.index)
 
         # ── Stochastic (14, 3) ────────────────────────────────────────────────
         _stoch = ta.momentum.StochasticOscillator(high, low, close, window=14, smooth_window=3)
