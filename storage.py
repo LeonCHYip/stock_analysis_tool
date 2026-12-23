@@ -1372,6 +1372,20 @@ def get_etf_tickers() -> list[str]:
     return [r[0] for r in rows]
 
 
+def get_first_price_dates(tickers: list[str]) -> dict[str, str]:
+    """{ticker: oldest stored price date}. For a recent listing that is its
+    first trading day; for older names it is just where our history starts."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["?" for _ in tickers])
+    rows = _conn().execute(
+        f"SELECT ticker, CAST(MIN(date) AS TEXT) FROM price_history "
+        f"WHERE ticker IN ({placeholders}) GROUP BY ticker",
+        tickers,
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
 # ── Fundamentals ──────────────────────────────────────────────────────────────
 
 def save_fundamental(ticker: str, fetch_date: str, fields: dict) -> None:

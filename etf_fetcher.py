@@ -33,6 +33,7 @@ from pathlib import Path
 import pandas as pd
 import yfinance as yf
 
+import scan_state
 import storage
 from yf_session import YF_SESSION, YF_DL_LOCK, close_thread_curl
 from market_calendar import (
@@ -463,6 +464,49 @@ def fetch_and_store_etfs(tickers: list[str], log=print,
         raise
     finally:
         close_thread_curl()
+
+
+def start_background_fetch(tab_id: str, tickers: list[str]) -> None:
+    """Run fetch_and_store_etfs on a daemon thread, with its progress in
+    scan_state.ETF_FETCH[tab_id] for the ETF tab to render. Lives here so the
+    auto-scan scheduler can start one without a page being open."""
+    stop = threading.Event()
+    log_lines: list[str] = []
+
+    def _log(msg: str) -> None:
+        # Unbounded would mean ~6k lines for a full-universe run with errors;
+        # the file log (scan_debug.log) keeps everything, this is just the pane.
+        log_lines.append(str(msg))
+        if len(log_lines) > 500:
+            del log_lines[:-500]
+
+    state = {"stop": stop, "log": log_lines, "result": None, "n": len(tickers),
+             "done": 0, "total": len(tickers), "ok": 0, "failed": 0,
+             "profile_failed": 0, "ticker": "", "elapsed": 0.0, "eta": 0.0,
+             "started": time.time()}
+
+    def _progress(done: int, total: int, info: dict | None = None) -> None:
+        state["done"] = done
+        state["total"] = total
+        if info:
+            state.update(info)        # ok / failed / profile_failed / ticker /
+                                      # elapsed / eta -- see fetch_and_store_etfs
+
+    def _run() -> None:
+        try:
+            state["result"] = fetch_and_store_etfs(
+                tickers, log=_log, stop_event=stop, progress=_progress)
+        except Exception as e:                       # never let the thread die silently
+            state["result"] = {"error": str(e)}
+            _log(f"ERROR: {e}")
+            _log(traceback.format_exc())
+            _logger.info(f"[etf] fetch thread died: {traceback.format_exc()}")
+
+    state["thread"] = threading.Thread(target=_run, name=f"etf-fetch-{tab_id}",
+                                       daemon=True)
+    scan_state.ETF_FETCH[tab_id] = state
+    _logger.info(f"[etf] FETCH START {len(tickers)} tickers (tab {tab_id})")
+    state["thread"].start()
 
 
 if __name__ == "__main__":

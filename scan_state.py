@@ -62,3 +62,8 @@ AUTO_STALE: dict = {"date": None, "attempts": 0, "last": 0.0}
 # Streamlit. The thread itself survives (it holds its own references), which is
 # why a fetch could be hammering Yahoo with nothing in the UI to show it.
 ETF_FETCH: dict[str, dict] = {}
+
+# New-ETF fetch bookkeeping for app.py's _auto_new_etf_fetch: the ET date and
+# the tickers already tried on it, so an ETF Yahoo has no data for yet is tried
+# once a day rather than on every 5-minute poll.
+NEW_ETFS: dict = {"date": None, "tried": set()}

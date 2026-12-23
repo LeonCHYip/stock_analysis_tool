@@ -15,6 +15,7 @@ import resource
 import subprocess
 import sys
 import threading
+from collections import Counter
 import concurrent.futures
 import time
 import traceback
@@ -4458,42 +4459,30 @@ with st.sidebar:
     # ── Ticker universe refresh (NASDAQ Trader symbol directory) ──────────────
     with st.expander("🔄 Ticker universe"):
         st.caption(
-            "Refresh the US-listed symbol universe from the NASDAQ Trader "
-            "directory. Writes **tickers_common.txt** (common stocks / ADRs — "
-            "kept separate from the in-use tickers.txt for comparison) and "
-            "**etfs.txt** (ETFs / ETNs / closed-end funds)."
+            "Stock and ETF lists update by themselves at 8:00am and 4:15pm ET on "
+            "weekdays, from Nasdaq Trader's directory of every US listing. New "
+            "stocks join the scan list, delisted ones leave it. "
+            "See the **🗓 List Changes** tab for the history."
         )
-        if st.button("Fetch latest ticker lists", width="stretch",
+        try:
+            _last_refresh = ticker_fetcher.last_refresh()
+        except Exception:
+            _last_refresh = None
+        st.caption(f"Last updated: {_last_refresh:%d %b %Y, %H:%M} ET"
+                   if _last_refresh else "Not updated yet.")
+        if st.button("Update lists now", width="stretch",
                      key="refresh_ticker_universe_btn"):
-            with st.spinner("Downloading NASDAQ Trader symbol directory…"):
+            with st.spinner("Downloading the US listings directory…"):
                 try:
-                    st.session_state["_ticker_refresh_result"] = \
-                        ticker_fetcher.refresh_ticker_universe(write=True)
+                    _res = ticker_fetcher.refresh_ticker_universe()
+                    st.success(
+                        f"{_res['meta']['n_common']:,} stocks and "
+                        f"{_res['meta']['n_funds']:,} ETFs listed. "
+                        f"{len(_res['events'])} changes. Scan list: "
+                        f"+{len(_res['scan']['added'])} / "
+                        f"−{len(_res['scan']['removed'])}.")
                 except Exception as e:
-                    st.session_state["_ticker_refresh_result"] = {"error": str(e)}
-        _res = st.session_state.get("_ticker_refresh_result")
-        if _res:
-            if _res.get("error"):
-                st.error(f"Fetch failed: {_res['error']}")
-            else:
-                m = _res["meta"]
-                st.success(
-                    f"Common: {m['n_common']} · Funds: {m['n_funds']} · "
-                    f"Dropped: {m['n_dropped']}"
-                )
-                for _k, _lbl in (("common", "tickers_common.txt"),
-                                 ("etf", "etfs.txt")):
-                    d = _res[_k]
-                    st.caption(
-                        f"**{_lbl}**: {d['n_old']} → {d['n_new']} "
-                        f"(+{len(d['added'])} / −{len(d['removed'])})"
-                    )
-                    if d["added"]:
-                        st.caption(f"➕ {', '.join(d['added'][:15])}"
-                                   f"{' …' if len(d['added']) > 15 else ''}")
-                    if d["removed"]:
-                        st.caption(f"➖ {', '.join(d['removed'][:15])}"
-                                   f"{' …' if len(d['removed']) > 15 else ''}")
+                    st.error(f"Update failed: {e}")
 
     st.markdown("""
 **Indicators**  
@@ -5043,13 +5032,59 @@ def _auto_stale_retry(universe: set[str]) -> None:
     _launch_scan_headless(behind, label, fetch_peers=False, vpn_rotate=False)
 
 
+def _auto_refresh_universe() -> None:
+    """Refresh the ticker lists at ticker_fetcher.REFRESH_SLOTS (08:00 and 16:15
+    ET). Runs whether or not the auto-scan toggle is on. A failure stays due, so
+    the next poll retries it; the scan meanwhile uses the list it has, and picks
+    up any late additions on a later poll the same evening."""
+    if not ticker_fetcher.refresh_due():
+        return
+    res = ticker_fetcher.refresh_ticker_universe()
+    _slog(f"[universe] REFRESHED  {res['meta']['n_common']} stocks, "
+          f"{res['meta']['n_funds']} ETFs, {len(res['events'])} changes  "
+          f"scan list +{len(res['scan']['added'])}/-{len(res['scan']['removed'])}")
+
+
+_NEW_ETF_LOOKBACK_DAYS = 30
+
+
+def _auto_new_etf_fetch() -> None:
+    """After the close, fetch ETFs that joined etfs.txt recently and have no
+    data yet, so a new listing shows in the ETF Screen the day it lists. The
+    rest of the ETF universe is still refreshed by hand."""
+    from market_calendar import now_et, get_trading_days
+    _now = now_et()
+    if (_now.hour, _now.minute) < (16, 30) or not get_trading_days(_now.date(), _now.date()):
+        return
+    if _scan_state.PROC_SCAN is not None:
+        return                      # Yahoo downloads share one lock; stocks first
+    if any(s["thread"].is_alive() for s in list(_scan_state.ETF_FETCH.values())):
+        return
+    seen = _scan_state.NEW_ETFS
+    if seen["date"] != _now.date():
+        seen.update(date=_now.date(), tried=set())
+    since = (_now.date() - timedelta(days=_NEW_ETF_LOOKBACK_DAYS)).isoformat()
+    recent = {c["ticker"] for c in ticker_fetcher.load_changes()
+              if c["list"] == "ETF" and c["action"] == "Added" and c["date"] >= since}
+    todo = sorted((recent & set(load_etf_list())) - seen["tried"]
+                  - set(storage.get_etf_tickers()))
+    if not todo:
+        return
+    seen["tried"].update(todo)
+    _slog(f"[universe] fetching {len(todo)} newly listed ETFs")
+    import etf_fetcher
+    etf_fetcher.start_background_fetch("etf", todo)
+
+
 def _auto_scan_loop() -> None:
     while True:
         time.sleep(_AUTO_SCAN_POLL_SECS)
-        try:
-            _auto_scan_poll()
-        except Exception:
-            _slog(f"[auto-scan] poll failed: {traceback.format_exc()}")
+        # In this order: the scan should see today's listings.
+        for _step in (_auto_refresh_universe, _auto_scan_poll, _auto_new_etf_fetch):
+            try:
+                _step()
+            except Exception:
+                _slog(f"[auto-scan] {_step.__name__} failed: {traceback.format_exc()}")
 
 
 if not any(t.name == "auto-scan-scheduler" for t in threading.enumerate()):
@@ -5791,46 +5826,7 @@ _ETF_FETCH_STATE = _scan_state.ETF_FETCH
 
 def _start_etf_fetch(tab_id: str, tickers: list[str]) -> None:
     import etf_fetcher
-    stop = threading.Event()
-    log_lines: list[str] = []
-
-    def _log(msg: str) -> None:
-        # Unbounded would mean ~6k lines for a full-universe run with errors;
-        # the file log (scan_debug.log) keeps everything, this is just the pane.
-        log_lines.append(str(msg))
-        if len(log_lines) > 500:
-            del log_lines[:-500]
-
-    def _progress(done: int, total: int, info: dict | None = None) -> None:
-        _st = _ETF_FETCH_STATE.get(tab_id)
-        if _st is None:
-            return
-        _st["done"] = done
-        _st["total"] = total
-        if info:
-            _st.update(info)          # ok / failed / profile_failed / ticker /
-                                      # elapsed / eta -- see fetch_and_store_etfs
-
-    def _run() -> None:
-        try:
-            res = etf_fetcher.fetch_and_store_etfs(
-                tickers, log=_log, stop_event=stop, progress=_progress)
-            _ETF_FETCH_STATE[tab_id]["result"] = res
-        except Exception as e:                       # never let the thread die silently
-            _ETF_FETCH_STATE[tab_id]["result"] = {"error": str(e)}
-            _log(f"ERROR: {e}")
-            _log(traceback.format_exc())
-            _slog(f"[etf] fetch thread died: {traceback.format_exc()}")
-
-    th = threading.Thread(target=_run, name=f"etf-fetch-{tab_id}", daemon=True)
-    _ETF_FETCH_STATE[tab_id] = {"thread": th, "stop": stop, "log": log_lines,
-                                "result": None, "n": len(tickers),
-                                "done": 0, "total": len(tickers),
-                                "ok": 0, "failed": 0, "profile_failed": 0,
-                                "ticker": "", "elapsed": 0.0, "eta": 0.0,
-                                "started": time.time()}
-    _slog(f"[etf] FETCH START {len(tickers)} tickers (tab {tab_id})")
-    th.start()
+    etf_fetcher.start_background_fetch(tab_id, tickers)
 
 
 def _etf_render_error_groups(errors: dict[str, str], limit: int = 8) -> None:
@@ -5955,7 +5951,9 @@ def render_etf_tab(tab_id: str) -> None:
         "Fetch ETF price + fund data from Yahoo, derive the same technical "
         "indicators as the stock screener plus SPY relative-strength, and rank "
         "by a composite **Trend Score** (0–100). Universe list: **etfs.txt** "
-        "(refresh it from the sidebar '🔄 Ticker universe')."
+        "(updated automatically, see **🗓 List Changes**). ETFs new to "
+        "the list are fetched after the close on their own; use Fetch to refresh "
+        "the rest."
     )
 
     # ── Fetch controls ────────────────────────────────────────────────────────
@@ -6075,22 +6073,22 @@ def render_etf_tab(tab_id: str) -> None:
         )
 
     # Latest close date only: hide ETFs not refreshed on the most recent close
-    # date across the fetched universe (mixed-freshness guard; no duplicate rows
-    # exist because tech_indicators is one-row-per-(ticker,date) and the table
-    # already shows each ticker's latest row).
+    # date (mixed-freshness guard; the table already shows one row per ticker).
+    # The reference date must be shared by at least 5% of the ETFs: newly listed
+    # ones are fetched daily by themselves, and taking the plain maximum would
+    # let those few hide everything from the last full fetch.
     latest_only = st.checkbox(
         "Latest close date only", value=True, key=f"etf_latest_close_{tab_id}",
-        help="Show only ETFs whose latest stored close date equals the most "
-             "recent close date across all fetched ETFs.",
+        help="Show only ETFs from the last full fetch or newer.",
     )
     if latest_only and kept:
-        _max_asof = max(
-            (tech_map[t].get("as_of_date") for t in etf_tickers
-             if tech_map.get(t, {}).get("as_of_date") is not None),
-            default=None)
-        if _max_asof is not None:
-            kept = [t for t in kept
-                    if tech_map.get(t, {}).get("as_of_date") == _max_asof]
+        _asof = {t: tech_map[t]["as_of_date"] for t in etf_tickers
+                 if tech_map.get(t, {}).get("as_of_date") is not None}
+        _counts = Counter(_asof.values())
+        _ref_asof = max((d for d, n in _counts.items() if n >= 0.05 * len(_asof)),
+                        default=max(_counts, default=None))
+        if _ref_asof is not None:
+            kept = [t for t in kept if t in _asof and _asof[t] >= _ref_asof]
 
     # numeric-aware sort with None always last (regardless of direction)
     _numeric_sort = sort_col not in _ETF_TEXT_COLS and sort_col not in _ETF_BOOL_COLS
@@ -6159,6 +6157,75 @@ def render_etf_tab(tab_id: str) -> None:
                     st.caption("No sector data.")
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# List Changes tab
+# ══════════════════════════════════════════════════════════════════════════════
+
+def render_list_changes_tab() -> None:
+    st.caption("Stocks and ETFs that joined or left the US exchanges. **Date** is the "
+               "day the change first showed in the exchange directory, checked at "
+               "8:00am and 4:15pm ET on weekdays.")
+    changes = ticker_fetcher.load_changes()
+    if not changes:
+        st.info("No changes recorded yet. The first check runs within 5 minutes of "
+                "starting the app, or use **🔄 Ticker universe** in the sidebar.")
+        return
+
+    c1, c2, c3, c4 = st.columns([2, 2, 2, 3])
+    with c1:
+        lst = st.radio("List", ["All", "Stock", "ETF"], horizontal=True, key="chg_list")
+    with c2:
+        action = st.radio("Change", ["All", "Added", "Removed"], horizontal=True,
+                          key="chg_action")
+    with c3:
+        period = st.selectbox("Period", ["Last 7 days", "Last 30 days", "Last 90 days",
+                                         "All"], index=1, key="chg_period")
+    with c4:
+        query = st.text_input("Ticker or name", key="chg_query").strip().lower()
+
+    from market_calendar import et_today
+    since = ("" if period == "All" else
+             (et_today() - timedelta(days=int(period.split()[1]))).isoformat())
+    rows = [c for c in changes
+            if c["date"] >= since and lst in ("All", c["list"])
+            and action in ("All", c["action"])
+            and (not query or query in c["ticker"].lower() or query in c["name"].lower())]
+
+    first = storage.get_first_price_dates(
+        sorted({c["ticker"] for c in rows if c["action"] == "Added"}))
+
+    def _first_trade(c: dict) -> str | None:
+        # Only a recent first bar is a listing day. An older one means a ticker
+        # change, or simply where the stored history begins.
+        d = first.get(c["ticker"]) if c["action"] == "Added" else None
+        if d and (date.fromisoformat(c["date"]) - date.fromisoformat(d)).days <= 150:
+            return d
+        return None
+
+    st.caption(f"**{len(rows)}** changes")
+    df = pd.DataFrame([{
+        "Date": c["date"], "List": c["list"], "Change": c["action"],
+        "Ticker": c["ticker"], "Name": c["name"], "Exchange": c["exchange"],
+        "First trade": _first_trade(c), "In scan": c["scanned"], "Note": c["note"],
+    } for c in rows], columns=["Date", "List", "Change", "Ticker", "Name", "Exchange",
+                               "First trade", "In scan", "Note"])
+    st.dataframe(df, hide_index=True, width="stretch",
+                 height=min(700, 40 + 35 * max(1, min(len(df), 18))),
+                 column_config={
+                     "First trade": st.column_config.TextColumn(
+                         help="First day with a price. Filled in after the first scan."),
+                     "In scan": st.column_config.TextColumn(
+                         help="Whether the scan covers it (for removals, whether it did)."),
+                 })
+
+    unlisted = ticker_fetcher.unlisted_in_scan()
+    if unlisted:
+        with st.expander(f"⚠️ {len(unlisted)} tickers in the scan list are on no US exchange"):
+            st.caption("OTC names, or ones that delisted or changed ticker before this log "
+                       "began. They stay in tickers.txt until you take them out.")
+            st.write(", ".join(unlisted))
+
+
 # ── Dynamic tabs ──────────────────────────────────────────────────────────────
 _scan_tabs_list = _get_scan_tabs()
 
@@ -6172,13 +6239,14 @@ with _plus_col_r:
         st.rerun()
 
 _all_tab_labels = [f"📊 {t['name']}" for t in _scan_tabs_list] + [
-    "🧺 ETF Screen",
+    "🧺 ETF Screen", "🗓 List Changes",
     "🤖 AI Analysis", "📡 Event Scanner", "🔀 Swing Cycle Analysis",
     "🧪 Strategy Backtester", "📤 Export Data", "📖 Column Reference",
 ]
 _all_tab_widgets = st.tabs(_all_tab_labels)
-_scan_tab_widgets = _all_tab_widgets[:-7]
-tab_etf      = _all_tab_widgets[-7]
+_scan_tab_widgets = _all_tab_widgets[:-8]
+tab_etf      = _all_tab_widgets[-8]
+tab_changes  = _all_tab_widgets[-7]
 tab_ai       = _all_tab_widgets[-6]
 tab_event    = _all_tab_widgets[-5]
 tab_swing    = _all_tab_widgets[-4]
@@ -6203,6 +6271,10 @@ for _scan_tab_widget, _scan_tab_cfg in zip(_scan_tab_widgets, _scan_tabs_list):
 with tab_etf:
     st.markdown("### 🧺 ETF Screen")
     render_etf_tab("etf")
+
+with tab_changes:
+    st.markdown("### 🗓 List Changes")
+    render_list_changes_tab()
 
 # ══════════════════════════════════════════════════════════════════════════════
 # TAB 2: AI Analysis

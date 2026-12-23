@@ -463,7 +463,8 @@ is printed in the newsletter footer.
 
 ### ETF Screen
 
-**The ETF fetch is MANUAL only.** The only trigger is the Fetch button in the tab
+**The full ETF fetch is MANUAL only** (newly listed ETFs are the exception, see "Ticker lists").
+Its only trigger is the Fetch button in the tab
 (blank ticker box = the whole `etfs.txt` universe, ~5,700 names). `_auto_scan_poll`
 at 16:30 ET reads `tickers.txt` only, `_auto_stale_retry` likewise, and the
 newsletter never touches ETFs — so `asset_type='etf'` rows are exactly as stale as
@@ -542,5 +543,18 @@ dominate the momentum and RS sub-scores and a near-untradeable micro-ETF ranks
 beside QQQ. `_ETF_FETCH_STATE` lives in `app.py`, not `scan_state.py`, so a
 Streamlit restart orphans a running fetch thread.
 
-### tickers.txt
-Large comma-separated file of ~2 500 US tickers used for bulk scan mode. `all_tickers.txt` is a similar list. Neither is actively managed — they are reference lists for the scan queue.
+### Ticker lists (`tickers.txt`, `etfs.txt`)
+`ticker_fetcher.py` keeps both current from Nasdaq Trader's symbol directory. The auto-scan
+scheduler refreshes them at 08:00 and 16:15 ET on weekdays, ahead of the 16:30 scan.
+
+- `tickers.txt` (~2,500 curated names, what the stock scan reads) is **patched**, never
+  regenerated: new common stocks are appended, delisted ones removed. ~3,400 listed stocks are left
+  out on purpose. SPACs are logged but not added until their merger closes.
+- `etfs.txt` and `tickers_common.txt` are rewritten in full.
+- `ticker_universe.json` is the last directory snapshot, and `ticker_changes.csv` the dated change
+  log behind the "List Changes" tab. Both are gitignored and local. Deleting the snapshot makes the
+  next refresh compare against the list files instead, which carry no names.
+- A truncated download, or one 10% smaller than the last, is refused and no file changes.
+- `_auto_new_etf_fetch` fetches newly listed ETFs after the stock scan. The full ETF fetch is still
+  manual, so the ETF tab's "Latest close date only" compares against the newest date shared by at
+  least 5% of ETFs; a plain maximum would let a handful of new listings hide the rest.

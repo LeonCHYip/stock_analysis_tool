@@ -50,6 +50,10 @@ CRWV_*.md
 *.db
 *.sqlite
 
+# Exchange directory snapshot and the listing change log (ticker_fetcher.py)
+ticker_universe.json
+ticker_changes.csv
+
 # Daily close newsletter output
 reports/
 
